@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use pizza_delivery_core::event::SYSTEM_JOB;
 use pizza_delivery_core::{Actor, JobId, NewEvent};
 
+use crate::access::Reject;
 use crate::config::Config;
 use crate::handler::{handle, Env};
 use crate::lock::acquire;
@@ -108,6 +109,16 @@ fn connection(stream: TcpStream, api: &Api) -> std::io::Result<()> {
     };
     let origin = match api.gate.authenticate(&req.headers, api.env.now_ms() / 1000) {
         Ok(origin) => origin,
+        Err(Reject::Disabled) => {
+            return write_reply(
+                &stream,
+                denied(
+                    401,
+                    "remote-disabled",
+                    "remote access is disabled on this daemon",
+                ),
+            )
+        }
         Err(_) => {
             return write_reply(
                 &stream,

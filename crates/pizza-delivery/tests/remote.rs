@@ -44,6 +44,29 @@ fn a_remote_request_needs_a_valid_access_assertion_while_local_stays_trusted() -
 }
 
 #[test]
+fn a_tunnelled_request_to_a_daemon_without_remote_access_says_so() -> TestResult {
+    let h = Harness::new()?;
+
+    let (status, body) = h.http_with("GET", "/api/jobs", &[RAY], None)?;
+    assert_eq!(status, 401);
+    assert_eq!(body["kind"], "remote-disabled");
+    assert_eq!(body["message"], "remote access is disabled on this daemon");
+    Ok(())
+}
+
+#[test]
+fn a_bad_assertion_keeps_the_generic_reply() -> TestResult {
+    let signer = Signer::one();
+    let certs = CertsServer::start(&[("k1", &signer)])?;
+    let h = remote(&certs)?;
+
+    let (_, body) = h.http_with("GET", "/api/jobs", &[RAY, (ASSERTION, "garbage")], None)?;
+    assert_eq!(body["kind"], "unauthorized");
+    assert_eq!(body["message"], "access assertion required");
+    Ok(())
+}
+
+#[test]
 fn every_way_an_assertion_can_be_wrong_is_a_401() -> TestResult {
     let signer = Signer::one();
     let other = Signer::two();
