@@ -311,7 +311,7 @@ pub struct Triage {
 pub const DEFAULT_MAX_STAGES: usize = 10;
 pub const MAX_HINT_CHARS: usize = 2000;
 pub const MAX_RISK_FLAG_CHARS: usize = 40;
-pub const MAX_MODEL_CHARS: usize = 64;
+pub const MAX_MODEL_CHARS: usize = 200;
 
 /// Optional "Additional Parameters" a submitter can give to sharpen triage.
 /// Every field is optional; all unset means the heuristics decide alone.
@@ -327,8 +327,9 @@ pub struct TriageOptions {
     pub context_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub risk_flags: Vec<String>,
-    /// Pins the Claude model for every stage of the job (for example
-    /// `haiku` or `sonnet`). Unset lets routing pick the stage default.
+    /// Pins the model for every stage of the job: a Claude name (`haiku`),
+    /// an alias every agent maps (`fast`, `balanced`, `deep`), or
+    /// `agent:model` to pin one agent. Unset lets routing pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
@@ -360,10 +361,19 @@ impl std::fmt::Display for OptionsError {
             ),
             Self::BadModel(model) => write!(
                 f,
-                "model {model:?} must be a non-blank name without spaces, at most {MAX_MODEL_CHARS} characters"
+                "model {model:?} must be a name without spaces, at most {MAX_MODEL_CHARS} characters, optionally with per-stage entries such as implement=agy:gemini-4-hydrogen-medium (comma separated)"
             ),
         }
     }
+}
+
+/// Names Claude itself runs. Routing maps the job `model` option per agent
+/// (see `RoutingConfig::job_model_for`), and only these reach Claude.
+pub fn is_claude_model(model: &str) -> bool {
+    matches!(model, "haiku" | "sonnet" | "opus")
+        || model
+            .strip_prefix("claude-")
+            .is_some_and(|rest| !rest.is_empty())
 }
 
 impl TriageOptions {
@@ -381,7 +391,8 @@ impl TriageOptions {
         if let Some(model) = &self.model {
             let ok = !model.is_empty()
                 && model.chars().count() <= MAX_MODEL_CHARS
-                && !model.chars().any(char::is_whitespace);
+                && !model.chars().any(char::is_whitespace)
+                && crate::routing::JobModelSpec::parse(model).is_ok();
             if !ok {
                 return Err(OptionsError::BadModel(model.clone()));
             }
@@ -1282,7 +1293,16 @@ mod tests {
                 OptionsError::BadRiskFlag(_)
             ));
         }
-        for model in ["", "claude sonnet", &"m".repeat(MAX_MODEL_CHARS + 1)] {
+        for model in [
+            "",
+            "claude sonnet",
+            &"m".repeat(MAX_MODEL_CHARS + 1),
+            "nostage=sonnet",
+            "implement=",
+            "a,b",
+            "implement=x,implement=y",
+            ",",
+        ] {
             assert!(matches!(
                 bad(TriageOptions {
                     model: Some(model.to_owned()),
@@ -1299,6 +1319,21 @@ mod tests {
             ..opts()
         };
         assert_eq!(ok.validate(), Ok(()));
+        for model in [
+            "sonnet",
+            "fast",
+            "agy:gemini-4-hydrogen-low",
+            "balanced,implement=opencode:opencode/deepseek-v4.1-flash-free",
+            "spec=deep,review=deep",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5[1m]",
+        ] {
+            let claude = TriageOptions {
+                model: Some(model.to_owned()),
+                ..opts()
+            };
+            assert_eq!(claude.validate(), Ok(()), "{model}");
+        }
     }
 
     #[test]

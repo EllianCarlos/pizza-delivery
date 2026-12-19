@@ -30,13 +30,25 @@ export const emptyOptionFields: OptionFields = {
   model: "",
 };
 
-/** Models offered as suggestions; any other value can still be typed. */
+/**
+ * Suggestions for the job model. Claude names reach Claude only, aliases map
+ * to a model per agent (routing file), `agent:model` pins one agent, and a
+ * `stage=` entry puts that agent first for one stage; entries combine with
+ * commas. Any other value can still be typed.
+ */
 export const MODEL_SUGGESTIONS: { value: string; description: string }[] = [
   { value: "haiku", description: "Claude: cheapest; default for triage and memorize" },
   { value: "sonnet", description: "Claude: default for disambiguate, spec, implement, fix and review" },
   { value: "opus", description: "Claude: hard or risky jobs" },
-  { value: "gemini-flash", description: "Agy: fast Gemini model" },
-  { value: "deepseek/chat", description: "Opencode: provider/model format" },
+  { value: "fast", description: "Alias: each agent's cheap model" },
+  { value: "balanced", description: "Alias: each agent's everyday model" },
+  { value: "deep", description: "Alias: each agent's strongest model" },
+  { value: "agy:gemini-4-hydrogen-medium", description: "Agent pin: agy on this model" },
+  { value: "opencode:opencode/deepseek-v4.1-flash-free", description: "Agent pin: opencode free model" },
+  {
+    value: "implement=opencode:opencode/deepseek-v4.1-flash-free",
+    description: "Per stage: opencode free model implements; the rest uses routing",
+  },
 ];
 
 /**

@@ -126,8 +126,13 @@ impl Store for NotifyingStore {
         self.inner.claim_stage(request)
     }
 
-    fn heartbeat(&mut self, stage_id: &str, expires_ms: i64) -> Result<(), StoreError> {
-        self.inner.heartbeat(stage_id, expires_ms)
+    fn heartbeat(
+        &mut self,
+        stage_id: &str,
+        holder: &str,
+        expires_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.inner.heartbeat(stage_id, holder, expires_ms)
     }
 
     fn set_lease_process(

@@ -62,6 +62,10 @@ pub struct ExpiredLease {
 pub enum StoreError {
     #[error("store failure: {0}")]
     Backend(String),
+    /// A stage event arrived after the job already failed, completed or
+    /// needed a human: a stale run that outlived its lease. Not recorded.
+    #[error("event dropped: {0}")]
+    Fenced(String),
 }
 
 pub trait Store: Send {
@@ -74,7 +78,13 @@ pub trait Store: Send {
     fn quota_events(&self) -> Result<Vec<Event>, StoreError>;
     fn append_event(&mut self, event: NewEvent) -> Result<Event, StoreError>;
     fn claim_stage(&mut self, request: ClaimRequest) -> Result<Option<Claimed>, StoreError>;
-    fn heartbeat(&mut self, stage_id: &str, expires_ms: i64) -> Result<(), StoreError>;
+    /// Extends the lease on a stage, only while `holder` still holds it.
+    fn heartbeat(
+        &mut self,
+        stage_id: &str,
+        holder: &str,
+        expires_ms: i64,
+    ) -> Result<(), StoreError>;
     fn set_lease_process(&mut self, stage_id: &str, pid: u32, start: u64)
         -> Result<(), StoreError>;
     fn expired_leases(&self, now_ms: i64) -> Result<Vec<ExpiredLease>, StoreError>;

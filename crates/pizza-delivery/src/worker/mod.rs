@@ -206,7 +206,14 @@ impl Worker<'_> {
             actor: Actor::Daemon,
             payload,
         };
-        self.with_store(|s| s.append_event(event)).map(|_| ())
+        match self.with_store(|s| s.append_event(event)) {
+            Ok(_) => Ok(()),
+            // A stale run writing to a finished job: drop it quietly.
+            Err(e) if matches!(e.downcast_ref::<StoreError>(), Some(StoreError::Fenced(_))) => {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn worktree_of(&self, repo: &Path, job: &JobId) -> PathBuf {
@@ -468,6 +475,16 @@ impl Worker<'_> {
         verdict: Verdict,
         release: Option<&str>,
     ) -> Result<()> {
+        // Fence: a run whose lease expired and was handed on (or reaped)
+        // must not settle the stage; its verdict is stale.
+        if let Some(holder) = release {
+            let holds = self
+                .with_store(|s| s.lease_of_job(job))?
+                .is_some_and(|l| l.holder == holder && l.stage_id == stage);
+            if !holds {
+                return Ok(());
+            }
+        }
         let events = self.with_store(|s| s.read_timeline(job))?;
         let verdict = match verdict {
             Verdict::Retry(cause, reason) => {
@@ -568,6 +585,20 @@ impl Worker<'_> {
     }
 
     fn run_claimed(&self, claimed: &Claimed) -> Result<()> {
+        // The lease is renewed for the whole stage, not only while the agent
+        // runs: worktree setup, handoff checks, recording and shipping can
+        // each outlast the TTL on their own.
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let beat = scope.spawn(|| self.beat(&claimed.stage_id, &stop));
+            let settled = self.execute_and_settle(claimed);
+            stop.store(true, Ordering::SeqCst);
+            let _ = beat.join();
+            settled
+        })
+    }
+
+    fn execute_and_settle(&self, claimed: &Claimed) -> Result<()> {
         let verdict = self.execute(claimed)?;
         if let Verdict::Retry(cause, reason) = &verdict {
             if cause.interrupts_work() {

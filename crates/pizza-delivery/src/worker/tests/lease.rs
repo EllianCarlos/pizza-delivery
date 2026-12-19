@@ -1,0 +1,358 @@
+//! Lease fencing and renewal.
+//!
+//! Scenario model (A and B are two holders of the same job's stage):
+//!
+//! | # | scenario                                               | expected                                          |
+//! |---|--------------------------------------------------------|---------------------------------------------------|
+//! | 1 | A claims, lease expires, B claims; A appends an event  | rejected or ignored (A is fenced out)             |
+//! | 2 | same; A records success for the old stage              | rejected or ignored, job state unchanged          |
+//! | 3 | A's stale release, and a non-holder release            | the live lease stays held by its real holder      |
+//! | 4 | stage outlives the lease TTL, heartbeat running        | lease renewed, never reaped while holder lives    |
+//! | 5 | heartbeat after the lease expired and was reaped       | must not revive the lease                         |
+//! | 6 | retries exhausted (job failed), old holder reports     | no events after the failure, job stays failed     |
+//! | 7 | two daemons race claim_stage on one queued stage       | exactly one wins                                  |
+//! | 8 | holder's heartbeat stalls, lease reaped, agent returns | the late run must not append to the failed job    |
+//!
+//! Production numbers (server.rs / config.rs): lease TTL 30 000 ms
+//! (`PIZZA_DELIVERY_LEASE_TTL_MS`), heartbeat every TTL/3 = 10 000 ms, and the
+//! heartbeat thread only runs while `agent.run` is in progress (stage.rs).
+
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+use pizza_delivery_core::event::Actor;
+use pizza_delivery_core::ClaimRequest;
+
+use super::*;
+
+fn claim(rig: &Rig, holder: &str, tag: &str) -> Result<Option<Claimed>> {
+    let request = ClaimRequest {
+        holder: holder.into(),
+        now_ms: rig.env.now.load(Ordering::SeqCst),
+        ttl_ms: rig.config.lease_ttl_ms,
+        stage_id: format!("S-{tag}"),
+        event_ids: [format!("EP-{tag}"), format!("EC-{tag}")],
+        require_triage: false,
+        agent: "claude".into(),
+        caps: Caps::default(),
+    };
+    rig.with_store(|s| s.claim_stage(request))
+}
+
+fn advance(rig: &Rig, ms: i64) {
+    rig.env.now.fetch_add(ms, Ordering::SeqCst);
+}
+
+fn event(tag: &str, stage: &str, payload: EventPayload) -> NewEvent {
+    NewEvent {
+        id: format!("T-{tag}"),
+        job_id: JobId::new("J1"),
+        stage_id: Some(stage.to_owned()),
+        ts_ms: 0,
+        actor: Actor::Daemon,
+        payload,
+    }
+}
+
+fn live_leases(rig: &Rig) -> Result<usize> {
+    rig.with_store(|s| s.expired_leases(i64::MAX))
+        .map(|l| l.len())
+}
+
+/// A claimed, expired and reaped, B holds the retried attempt.
+fn a_fenced_out_b_holds(rig: &Rig) -> Result<(Claimed, Claimed)> {
+    let a = claim(rig, "A", "a")?.ok_or_else(|| anyhow!("A got no claim"))?;
+    advance(rig, rig.config.lease_ttl_ms + 1);
+    rig.worker().reap()?;
+    let b = claim(rig, "B", "b")?.ok_or_else(|| anyhow!("B got no claim"))?;
+    assert_eq!(b.attempt, a.attempt + 1);
+    Ok((a, b))
+}
+
+fn count(rig: &Rig, kind: &str) -> Result<usize> {
+    Ok(rig.kinds()?.iter().filter(|k| **k == kind).count())
+}
+
+// Stage events carry no holder, so the store cannot tell A's from B's; the
+// fence is where the verdict is settled, which knows the holder.
+#[test]
+fn a_stale_holder_cannot_settle_the_stage_after_b_claimed() -> Result<()> {
+    let rig = Rig::new(vec![])?;
+    let (a, _b) = a_fenced_out_b_holds(&rig)?;
+    let before = rig.timeline()?.len();
+
+    for verdict in [
+        Verdict::Succeeded,
+        Verdict::Park {
+            until_ms: 1,
+            reason: "late".into(),
+        },
+        Verdict::Fail("late".into()),
+    ] {
+        rig.worker()
+            .settle(&JobId::new("J1"), &a.stage_id, verdict, Some("A"))?;
+    }
+
+    assert_eq!(
+        rig.timeline()?.len(),
+        before,
+        "verdicts from the expired holder A must be dropped: {:?}",
+        rig.kinds()?
+    );
+    assert_eq!(live_leases(&rig)?, 1, "B must still hold the lease");
+    Ok(())
+}
+
+#[test]
+fn a_stale_release_does_not_drop_the_new_holders_lease() -> Result<()> {
+    let rig = Rig::new(vec![])?;
+    let (a, _b) = a_fenced_out_b_holds(&rig)?;
+    assert_eq!(live_leases(&rig)?, 1);
+
+    let _ = rig.with_store(|s| {
+        s.append_event(event(
+            "rel",
+            &a.stage_id,
+            EventPayload::LeaseReleased { holder: "A".into() },
+        ))
+    });
+
+    assert_eq!(live_leases(&rig)?, 1, "B must still hold the lease");
+    Ok(())
+}
+
+#[test]
+fn a_non_holder_cannot_release_a_live_lease() -> Result<()> {
+    let rig = Rig::new(vec![])?;
+    let a = claim(&rig, "A", "a")?.ok_or_else(|| anyhow!("no claim"))?;
+
+    let _ = rig.with_store(|s| {
+        s.append_event(event(
+            "rel",
+            &a.stage_id,
+            EventPayload::LeaseReleased { holder: "B".into() },
+        ))
+    });
+
+    assert_eq!(
+        live_leases(&rig)?,
+        1,
+        "release by non-holder B must not free A's lease"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_heartbeat_after_the_lease_was_reaped_does_not_revive_it() -> Result<()> {
+    let rig = Rig::new(vec![])?;
+    let a = claim(&rig, "A", "a")?.ok_or_else(|| anyhow!("no claim"))?;
+    advance(&rig, rig.config.lease_ttl_ms + 1);
+    rig.worker().reap()?;
+    assert_eq!(live_leases(&rig)?, 0);
+
+    rig.with_store(|s| s.heartbeat(&a.stage_id, "A", i64::MAX))?;
+
+    assert_eq!(live_leases(&rig)?, 0);
+    Ok(())
+}
+
+#[test]
+fn an_unrenewed_lease_is_reaped_exactly_once() -> Result<()> {
+    let rig = Rig::new(vec![])?;
+    claim(&rig, "A", "a")?.ok_or_else(|| anyhow!("no claim"))?;
+    advance(&rig, rig.config.lease_ttl_ms + 1);
+
+    rig.worker().reap()?;
+    rig.worker().reap()?;
+
+    assert_eq!(count(&rig, "lease-expired")?, 1);
+    Ok(())
+}
+
+#[test]
+fn retries_exhausted_then_late_events_from_the_old_holder_are_dropped() -> Result<()> {
+    let rig = Rig::new(vec![])?;
+    let a = claim(&rig, "A", "a")?.ok_or_else(|| anyhow!("no claim"))?;
+    advance(&rig, rig.config.lease_ttl_ms + 1);
+    rig.worker().reap()?;
+    claim(&rig, "B", "b")?.ok_or_else(|| anyhow!("no second claim"))?;
+    advance(&rig, rig.config.lease_ttl_ms + 1);
+    rig.worker().reap()?;
+    assert_eq!(rig.job_state()?, JobState::Failed);
+    let before = rig.timeline()?.len();
+
+    let _ = rig.with_store(|s| {
+        s.append_event(event(
+            "late",
+            &a.stage_id,
+            EventPayload::AgentFellBack {
+                agent: "claude".into(),
+                reason: "late".into(),
+            },
+        ))
+    });
+    let _ = rig.worker().settle(
+        &JobId::new("J1"),
+        &a.stage_id,
+        Verdict::Succeeded,
+        Some("A"),
+    );
+
+    assert_eq!(rig.job_state()?, JobState::Failed);
+    assert_eq!(rig.timeline()?.len(), before, "{:?}", rig.kinds()?);
+    Ok(())
+}
+
+#[test]
+fn two_daemons_racing_claim_stage_do_not_both_win() -> Result<()> {
+    for round in 0..20 {
+        let dir = tempfile::TempDir::new()?;
+        let db = dir.path().join("l.db");
+        let mut first = SqliteStore::open(&db)?;
+        let mut second = SqliteStore::open(&db)?;
+        first.enqueue_job(NewJob {
+            id: JobId::new("J1"),
+            event_id: "E0".into(),
+            prompt: "p".into(),
+            repo: Some("/r".into()),
+            priority: Priority::Normal,
+            follow_up: None,
+            options: None,
+            submitted_at_ms: 0,
+        })?;
+        let request = |holder: &str| ClaimRequest {
+            holder: holder.into(),
+            now_ms: 100,
+            ttl_ms: 1000,
+            stage_id: format!("S-{holder}"),
+            event_ids: [format!("EP-{holder}"), format!("EC-{holder}")],
+            require_triage: false,
+            agent: "claude".into(),
+            caps: Caps::default(),
+        };
+        let barrier = std::sync::Barrier::new(2);
+        let (one, two) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                first.claim_stage(request("A"))
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                second.claim_stage(request("B"))
+            });
+            (a.join(), b.join())
+        });
+        let results = [one, two]
+            .into_iter()
+            .map(|r| {
+                r.map_err(|_| anyhow!("claim thread panicked"))?
+                    .map_err(anyhow::Error::from)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let won = results.iter().filter(|w| w.is_some()).count();
+        assert_eq!(
+            won, 1,
+            "round {round}: {won} daemons claimed the same stage"
+        );
+        assert_eq!(first.expired_leases(i64::MAX)?.len(), 1, "round {round}");
+    }
+    Ok(())
+}
+
+/// An agent that parks inside `run` until released, standing in for a long
+/// stage; `started` fires once the stage is inside the agent.
+struct Parked {
+    inner: FakeAgent,
+    started: Mutex<Sender<()>>,
+    release: Mutex<Receiver<()>>,
+}
+
+impl Agent for Parked {
+    fn run(&self, inv: &Invocation, on_spawn: &mut dyn FnMut(u32)) -> Result<AgentOutput> {
+        acquire(&self.started, "started")?.send(())?;
+        acquire(&self.release, "release")?.recv()?;
+        self.inner.run(inv, on_spawn)
+    }
+}
+
+fn parked(rig: &mut Rig) -> (Receiver<()>, Sender<()>) {
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let inner = FakeAgent {
+        tag: "claude".into(),
+        scripts: Mutex::new(vec![good()].into()),
+        egress: Arc::clone(&rig.egress),
+        prompts: Arc::clone(&rig.prompts),
+    };
+    rig.fleet = Fleet::new(vec![(
+        "claude".to_owned(),
+        AdapterKind::Claude,
+        Box::new(Parked {
+            inner,
+            started: Mutex::new(started_tx),
+            release: Mutex::new(release_rx),
+        }) as Box<dyn Agent>,
+    )]);
+    (started_rx, release_tx)
+}
+
+#[test]
+fn a_stage_longer_than_the_lease_keeps_its_lease_while_the_heartbeat_runs() -> Result<()> {
+    let mut rig = Rig::new(vec![])?;
+    let (started, release) = parked(&mut rig);
+    let ttl = rig.config.lease_ttl_ms;
+
+    std::thread::scope(|scope| -> Result<()> {
+        let run = scope.spawn(|| rig.worker().run_once());
+        started.recv()?;
+        // Five lease lifetimes pass; the 100 ms heartbeat must keep up.
+        for _ in 0..10 {
+            advance(&rig, ttl / 2);
+            std::thread::sleep(Duration::from_millis(250));
+            rig.worker().reap()?;
+            assert_eq!(
+                count(&rig, "lease-expired")?,
+                0,
+                "lease expired under a live holder"
+            );
+        }
+        release.send(())?;
+        run.join().map_err(|_| anyhow!("worker panicked"))??;
+        Ok(())
+    })?;
+
+    assert_eq!(count(&rig, "lease-expired")?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_run_whose_lease_was_reaped_cannot_write_to_the_failed_job() -> Result<()> {
+    let mut rig = Rig::new(vec![])?;
+    // The heartbeat never fires, as if the holder were wedged or its renewal failed.
+    rig.config.heartbeat_ms = 3_600_000;
+    let (started, release) = parked(&mut rig);
+    let ttl = rig.config.lease_ttl_ms;
+
+    std::thread::scope(|scope| -> Result<()> {
+        let run = scope.spawn(|| rig.worker().run_once());
+        started.recv()?;
+        advance(&rig, ttl + 1);
+        rig.worker().reap()?;
+        claim(&rig, "B", "b")?.ok_or_else(|| anyhow!("B got no claim"))?;
+        advance(&rig, ttl + 1);
+        rig.worker().reap()?;
+        assert_eq!(rig.job_state()?, JobState::Failed);
+        let frozen = rig.timeline()?.len();
+
+        release.send(())?;
+        let _ = run.join().map_err(|_| anyhow!("worker panicked"))?;
+
+        assert_eq!(rig.job_state()?, JobState::Failed);
+        assert_eq!(
+            rig.timeline()?.len(),
+            frozen,
+            "stale run appended after the job failed: {:?}",
+            rig.kinds()?
+        );
+        Ok(())
+    })
+}

@@ -101,7 +101,7 @@ struct Cli {
     )]
     risk_flags: Vec<String>,
 
-    /// Claude model for every stage of this job (e.g. haiku, sonnet)
+    /// Model for this job: a Claude name (haiku, sonnet, opus), an alias (fast, balanced, deep), or agent:model. Per stage: implement=agy:gemini-4-hydrogen-medium puts that agent first for that stage, with the rest of the chain as fallback. Combine with commas: balanced,implement=opencode:opencode/deepseek-v4.1-flash-free
     #[arg(
         long = "model",
         value_name = "MODEL",

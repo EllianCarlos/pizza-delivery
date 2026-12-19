@@ -65,6 +65,17 @@ pub fn render(config: &Config, report: &CheckReport) -> String {
             out.push_str(&format!("  error: {}: {problem}\n", stage.stage));
         }
     }
+    if !config.routing.aliases.is_empty() {
+        out.push_str("\njob model aliases (--model <alias>):\n");
+        for (alias, per_agent) in &config.routing.aliases {
+            let mapped = per_agent
+                .iter()
+                .map(|(agent, model)| format!("{agent}:{model}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("  {alias:<12} {mapped}\n"));
+        }
+    }
     out
 }
 
@@ -104,6 +115,11 @@ pub fn model_warnings(routing: &RoutingConfig, report: &CheckReport) -> Vec<Stri
                 .as_deref()
                 .map(|m| (c.candidate.agent.as_str(), m))
         })
+        .chain(routing.aliases.values().flat_map(|per_agent| {
+            per_agent
+                .iter()
+                .map(|(agent, model)| (agent.as_str(), model.as_str()))
+        }))
         .fold(BTreeMap::new(), |mut acc, (agent, model)| {
             acc.entry(agent).or_default().insert(model);
             acc

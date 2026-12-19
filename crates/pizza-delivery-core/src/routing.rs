@@ -163,6 +163,23 @@ struct RawConfig {
     rules: Vec<Rule>,
     #[serde(default)]
     models: Vec<ModelRule>,
+    #[serde(default)]
+    aliases: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// Job model aliases every install has: they name a tier, and each agent
+/// maps the tier to its own model. The owner file adds agents to these or
+/// defines more under `[aliases.<name>]`.
+fn builtin_aliases() -> BTreeMap<String, BTreeMap<String, String>> {
+    [("fast", "haiku"), ("balanced", "sonnet"), ("deep", "opus")]
+        .into_iter()
+        .map(|(alias, claude)| {
+            (
+                alias.to_owned(),
+                BTreeMap::from([("claude".to_owned(), claude.to_owned())]),
+            )
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +187,9 @@ pub struct RoutingConfig {
     pub agents: BTreeMap<String, AgentDef>,
     pub rules: Vec<Rule>,
     pub models: Vec<ModelRule>,
+    /// alias -> agent -> model. A job `model` naming an alias runs each
+    /// candidate on that agent's entry; an agent without one keeps its own.
+    pub aliases: BTreeMap<String, BTreeMap<String, String>>,
     pub threshold_permille: u32,
     pub default_backoff_ms: i64,
 }
@@ -190,6 +210,8 @@ pub enum ConfigError {
         index: usize,
         agent: String,
     },
+    #[error("aliases.{alias} names agent '{agent}' which is not defined under [agents]")]
+    UnknownAliasAgent { alias: String, agent: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -221,6 +243,7 @@ impl RoutingConfig {
                 }],
             }],
             models: vec![],
+            aliases: builtin_aliases(),
             threshold_permille: DEFAULT_THRESHOLD_PERMILLE,
             default_backoff_ms: DEFAULT_BACKOFF_MS,
         }
@@ -248,10 +271,15 @@ impl RoutingConfig {
             self.agents.into_iter().chain(raw.agents).collect();
         let rules: Vec<Rule> = raw.rules.into_iter().chain(self.rules).collect();
         let models: Vec<ModelRule> = raw.models.into_iter().chain(self.models).collect();
+        let mut aliases = self.aliases;
+        for (alias, per_agent) in raw.aliases {
+            aliases.entry(alias).or_default().extend(per_agent);
+        }
         let merged = Self {
             agents,
             rules,
             models,
+            aliases,
             threshold_permille,
             default_backoff_ms,
         };
@@ -259,6 +287,14 @@ impl RoutingConfig {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        if let Some((alias, agent)) = self.aliases.iter().find_map(|(alias, per_agent)| {
+            per_agent
+                .keys()
+                .find(|agent| !self.agents.contains_key(*agent))
+                .map(|agent| (alias.clone(), agent.clone()))
+        }) {
+            return Err(ConfigError::UnknownAliasAgent { alias, agent });
+        }
         if let Some((row, agent)) = self.models.iter().enumerate().find_map(|(row, m)| {
             let agent = m.agent.as_deref().unwrap_or("claude");
             (!self.agents.contains_key(agent)).then(|| (row, agent.to_owned()))
@@ -405,10 +441,109 @@ pub fn default_claude_model(stage: &str) -> &'static str {
     }
 }
 
+/// A job's `model` option: an optional default for every stage plus
+/// per-stage entries, comma separated, for example
+/// `balanced,implement=opencode:opencode/deepseek-v4.1-flash-free`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobModelSpec {
+    pub default: Option<String>,
+    pub stages: BTreeMap<String, String>,
+}
+
+impl JobModelSpec {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut spec = Self::default();
+        for entry in text.split(',') {
+            if entry.is_empty() {
+                return Err("empty entry between commas".to_owned());
+            }
+            match entry.split_once('=') {
+                None if spec.default.is_some() => {
+                    return Err(format!("{entry:?}: only one default model is allowed"));
+                }
+                None => spec.default = Some(entry.to_owned()),
+                Some((stage, value)) => {
+                    if !CHECKED_STAGES.contains(&stage) {
+                        return Err(format!(
+                            "{stage:?} is not a stage; use one of {}",
+                            CHECKED_STAGES.join(", ")
+                        ));
+                    }
+                    if value.is_empty() || value.contains('=') {
+                        return Err(format!("{entry:?}: expected stage=model"));
+                    }
+                    if spec
+                        .stages
+                        .insert(stage.to_owned(), value.to_owned())
+                        .is_some()
+                    {
+                        return Err(format!("stage {stage:?} is given twice"));
+                    }
+                }
+            }
+        }
+        Ok(spec)
+    }
+
+    /// What applies to `stage`: its own entry, else the default.
+    pub fn for_stage(&self, stage: &str) -> Option<&str> {
+        self.stages
+            .get(stage)
+            .map(String::as_str)
+            .or(self.default.as_deref())
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.default
+            .iter()
+            .chain(self.stages.values())
+            .map(String::as_str)
+    }
+}
+
+impl RoutingConfig {
+    /// The model a job's `model` option means for one candidate, or None when
+    /// it names nothing for that agent. The option is one of:
+    /// - `agent:model` (for example `agy:gemini-4-hydrogen-high`): pins that
+    ///   agent's model and leaves the others alone;
+    /// - an alias (`fast`, `balanced`, `deep`, or one the owner defines):
+    ///   each agent takes its own entry for the alias;
+    /// - a Claude name (`haiku`, `sonnet`, `opus`, `claude-*`): Claude only,
+    ///   since model names are per-provider.
+    pub fn job_model_for(&self, agent: &str, is_claude: bool, name: &str) -> Option<String> {
+        if let Some((pinned, model)) = name.split_once(':') {
+            let known = self.agents.contains_key(pinned);
+            // `claude-opus-5-5[1m]` style ids carry no agent prefix; only
+            // a known agent name before the colon makes it a pin.
+            if known {
+                return (pinned == agent && !model.is_empty()).then(|| model.to_owned());
+            }
+        }
+        if let Some(per_agent) = self.aliases.get(name) {
+            return per_agent.get(agent).cloned();
+        }
+        (is_claude && crate::triage::is_claude_model(name)).then(|| name.to_owned())
+    }
+
+    /// Whether a job `model` option names a model for at least one agent in
+    /// the config, so the submit path can say when it would be ignored.
+    pub fn job_model_known(&self, name: &str) -> bool {
+        JobModelSpec::parse(name).is_ok_and(|spec| {
+            spec.names().all(|n| {
+                self.agents.iter().any(|(agent, def)| {
+                    self.job_model_for(agent, def.adapter == AdapterKind::Claude, n)
+                        .is_some()
+                })
+            })
+        })
+    }
+}
+
 /// Fills in the model each candidate runs on: the rules rung of the model
 /// decider. Precedence, highest first:
 /// 1. the job's own `model` option (Claude candidates only, since model
-///    names are per-provider);
+///    names are per-provider; a name Claude cannot run is ignored, as jobs
+///    submitted before the submit-time check may carry one);
 /// 2. a model the [[rules]] chain names for that candidate;
 /// 3. the first matching row of the owner's [[models]] table;
 /// 4. for Claude, the LLM decider's pick in the live arm of its trial;
@@ -421,12 +556,17 @@ pub fn resolve_models(config: &RoutingConfig, routed: Routed, inputs: &ModelInpu
             .get(&c.agent)
             .is_some_and(|a| a.adapter == AdapterKind::Claude)
     };
+    // A spec that does not parse was refused at submit; an old job that
+    // carries one runs on the routing file's models.
+    let spec = inputs
+        .job_model
+        .and_then(|m| JobModelSpec::parse(m).ok())
+        .unwrap_or_default();
     let resolve = |c: Candidate| {
         let claude = is_claude(&c);
-        let model = inputs
-            .job_model
-            .filter(|_| claude)
-            .map(str::to_owned)
+        let model = spec
+            .for_stage(inputs.stage)
+            .and_then(|m| config.job_model_for(&c.agent, claude, m))
             .or(c.model)
             .or_else(|| {
                 config
@@ -442,8 +582,37 @@ pub fn resolve_models(config: &RoutingConfig, routed: Routed, inputs: &ModelInpu
             model,
         }
     };
+    let exhausted: Vec<String> = routed
+        .skipped
+        .iter()
+        .map(|(c, _)| c.agent.clone())
+        .collect();
+    let mut candidates: Vec<Candidate> = routed.candidates.into_iter().map(resolve).collect();
+    // A per-stage `agent:model` entry puts that agent first for the stage:
+    // the rest of the chain stays behind it, so a failure falls through.
+    if let Some((agent, model)) = spec
+        .stages
+        .get(inputs.stage)
+        .and_then(|v| v.split_once(':'))
+        .filter(|(agent, model)| config.agents.contains_key(*agent) && !model.is_empty())
+    {
+        let usable = config.agents.get(agent).is_some_and(|def| {
+            def.adapter.has(&stage_capabilities(inputs.stage))
+                && !refuses(inputs.stage, def.adapter)
+        });
+        if usable && !exhausted.iter().any(|a| a == agent) {
+            candidates.retain(|c| c.agent != agent);
+            candidates.insert(
+                0,
+                Candidate {
+                    agent: agent.to_owned(),
+                    model: Some(model.to_owned()),
+                },
+            );
+        }
+    }
     Routed {
-        candidates: routed.candidates.into_iter().map(resolve).collect(),
+        candidates,
         skipped: routed
             .skipped
             .into_iter()
@@ -1050,6 +1219,141 @@ chain = [{ agent = "hermes" }]
     }
 
     #[test]
+    fn job_model_maps_per_agent_through_aliases_pins_and_claude_names() -> Result<(), ConfigError> {
+        let config = config().with_owner(
+            r#"
+[aliases.fast]
+agy = "gemini-4-hydrogen-low"
+opencode = "opencode/deepseek-v4.1-flash-free"
+
+[aliases.review-grade]
+agy = "gemini-4-neon-high"
+"#,
+        )?;
+        let for_agent = |agent: &str, name: &str| {
+            let claude = agent == "claude";
+            config.job_model_for(agent, claude, name)
+        };
+        // A built-in alias keeps Claude's entry and gains the owner's.
+        assert_eq!(for_agent("claude", "fast").as_deref(), Some("haiku"));
+        assert_eq!(
+            for_agent("agy", "fast").as_deref(),
+            Some("gemini-4-hydrogen-low")
+        );
+        assert_eq!(for_agent("claude", "deep").as_deref(), Some("opus"));
+        // An alias an agent has no entry for leaves that agent on its own pick.
+        assert_eq!(for_agent("claude", "review-grade"), None);
+        assert_eq!(
+            for_agent("agy", "review-grade").as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        // agent:model pins one agent only.
+        assert_eq!(
+            for_agent("agy", "agy:gemini-4-neon-low").as_deref(),
+            Some("gemini-4-neon-low")
+        );
+        assert_eq!(for_agent("claude", "agy:gemini-4-neon-low"), None);
+        assert_eq!(
+            for_agent("claude", "claude:haiku").as_deref(),
+            Some("haiku")
+        );
+        // Claude names reach Claude only; foreign names reach nobody.
+        assert_eq!(for_agent("claude", "sonnet").as_deref(), Some("sonnet"));
+        assert_eq!(for_agent("agy", "sonnet"), None);
+        assert_eq!(for_agent("claude", "gemini-flash"), None);
+        assert!(config.job_model_known("fast"));
+        assert!(config.job_model_known("agy:anything"));
+        assert!(!config.job_model_known("gemini-flash"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_model_spec_has_one_default_and_per_stage_entries() -> Result<(), String> {
+        let spec = JobModelSpec::parse("balanced,implement=opencode:x/y,review=deep")?;
+        assert_eq!(spec.default.as_deref(), Some("balanced"));
+        assert_eq!(spec.for_stage("implement"), Some("opencode:x/y"));
+        assert_eq!(spec.for_stage("review"), Some("deep"));
+        assert_eq!(spec.for_stage("spec"), Some("balanced"));
+        for bad in [
+            "a,b",
+            "nostage=x",
+            "implement=",
+            "implement=a,implement=b",
+            "a,,b",
+            "implement=a=b",
+        ] {
+            assert!(JobModelSpec::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(JobModelSpec::parse("fast").map(|s| s.stages.len()), Ok(0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stage_pin_puts_that_agent_first_and_keeps_the_chain_as_fallback() {
+        let config = config();
+        let route_for = |stage: &str, spec: &str| {
+            let required = stage_capabilities(stage);
+            let routed = route(
+                &config,
+                &RouteRequest {
+                    stage,
+                    tier: "standard",
+                    repo: None,
+                    required: &required,
+                },
+                &fold_quota(&[]),
+                0,
+            )
+            .map(|r| {
+                resolve_models(
+                    &config,
+                    r,
+                    &ModelInputs {
+                        stage,
+                        job_model: Some(spec),
+                        ..ModelInputs::default()
+                    },
+                )
+            });
+            routed
+                .map(|r| {
+                    r.candidates
+                        .into_iter()
+                        .map(|c| (c.agent, c.model))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let pinned = route_for("implement", "implement=opencode:opencode/free-x");
+        assert_eq!(
+            pinned.first(),
+            Some(&("opencode".to_owned(), Some("opencode/free-x".to_owned())))
+        );
+        // The rest of the chain stays behind it, each agent once.
+        let agents: Vec<_> = pinned.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(agents.iter().filter(|a| **a == "opencode").count(), 1);
+        assert!(agents.contains(&"claude"), "{agents:?}");
+        // Other stages keep the routing order.
+        let other = route_for("review", "implement=opencode:opencode/free-x");
+        let baseline = route_for("review", "balanced");
+        let order =
+            |v: &[(String, Option<String>)]| v.iter().map(|c| c.0.clone()).collect::<Vec<_>>();
+        assert_eq!(order(&other), order(&baseline));
+        // A pin on an agent the stage refuses is not applied.
+        let refused = route_for("disambiguate", "disambiguate=agy:gemini-x");
+        assert_ne!(refused.first().map(|c| c.0.as_str()), Some("agy"));
+    }
+
+    #[test]
+    fn an_alias_naming_an_undefined_agent_is_rejected() {
+        let result = config().with_owner("[aliases.fast]\nnope = \"x\"\n");
+        assert!(
+            matches!(result, Err(ConfigError::UnknownAliasAgent { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn non_claude_candidates_keep_their_own_model() {
         let config = config();
         let required = stage_capabilities("triage");
@@ -1169,5 +1473,228 @@ model = "claude-opus-5-5"
                 agent: "nope".to_owned()
             })
         );
+    }
+
+    // Scenario model: job `model` option x candidate adapter.
+    //
+    // job model                    | claude candidate        | opencode/agy candidate
+    // -----------------------------+-------------------------+-----------------------
+    // sonnet/haiku/opus/claude-*   | applied (beats rules)   | never applied
+    // gemini-flash (foreign name)  | NOT applied: falls to   | never applied
+    // unknown name (frobnicate)    |   rule/[[models]]/decider/default
+    // none                         | rule > [[models]] > decider > stage default
+    // candidate agent not in config| model stays None, no panic
+
+    fn model_config() -> RoutingConfig {
+        RoutingConfig::builtin("claude")
+            .with_owner(
+                r#"
+[agents.opencode]
+adapter = "opencode"
+command = "opencode"
+[agents.agy]
+adapter = "agy"
+command = "agy"
+
+[[models]]
+stage = "spec"
+model = "opus"
+
+[[models]]
+agent = "agy"
+model = "gemini-pro"
+"#,
+            )
+            .unwrap_or_else(|_| RoutingConfig::builtin("claude"))
+    }
+
+    fn cand(agent: &str, model: Option<&str>) -> Candidate {
+        Candidate {
+            agent: agent.to_owned(),
+            model: model.map(str::to_owned),
+        }
+    }
+
+    fn resolved(
+        config: &RoutingConfig,
+        candidates: Vec<Candidate>,
+        stage: &str,
+        job_model: Option<&str>,
+        decider: Option<&str>,
+    ) -> Vec<Option<String>> {
+        resolve_models(
+            config,
+            Routed {
+                candidates,
+                skipped: Vec::new(),
+            },
+            &ModelInputs {
+                stage,
+                job_model,
+                decider,
+                ..ModelInputs::default()
+            },
+        )
+        .candidates
+        .into_iter()
+        .map(|c| c.model)
+        .collect()
+    }
+
+    #[test]
+    fn a_job_model_valid_for_claude_beats_rules_table_decider_and_default() {
+        let config = model_config();
+        for model in [
+            "sonnet",
+            "haiku",
+            "opus",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+        ] {
+            let got = resolved(
+                &config,
+                vec![cand("claude", Some("haiku"))],
+                "spec",
+                Some(model),
+                Some("sonnet"),
+            );
+            assert_eq!(got, vec![Some(model.to_owned())], "job model {model}");
+        }
+    }
+
+    #[test]
+    fn a_non_claude_job_model_is_never_forced_onto_a_claude_candidate() {
+        let config = model_config();
+        for foreign in [
+            "gemini-flash",
+            "gemini-3.6-flash",
+            "deepseek/chat",
+            "gpt-5",
+            "frobnicate",
+        ] {
+            let got = resolved(
+                &config,
+                vec![cand("claude", None)],
+                "implement",
+                Some(foreign),
+                None,
+            );
+            assert_ne!(
+                got,
+                vec![Some(foreign.to_owned())],
+                "claude would run `--model {foreign}` and get a 404"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejected_job_model_falls_through_to_the_rule_then_table_then_default() {
+        let config = model_config();
+        let rule = resolved(
+            &config,
+            vec![cand("claude", Some("haiku"))],
+            "spec",
+            Some("gemini-flash"),
+            None,
+        );
+        let table = resolved(
+            &config,
+            vec![cand("claude", None)],
+            "spec",
+            Some("gemini-flash"),
+            None,
+        );
+        let default = resolved(
+            &config,
+            vec![cand("claude", None)],
+            "implement",
+            Some("gemini-flash"),
+            None,
+        );
+        assert_eq!(rule, vec![Some("haiku".to_owned())]);
+        assert_eq!(table, vec![Some("opus".to_owned())]);
+        assert_eq!(default, vec![Some("sonnet".to_owned())]);
+    }
+
+    #[test]
+    fn precedence_without_a_job_model_is_rule_then_table_then_decider_then_default() {
+        let config = model_config();
+        let at = |c: Candidate, stage: &str, decider: Option<&str>| {
+            resolved(&config, vec![c], stage, None, decider)
+        };
+        assert_eq!(
+            at(cand("claude", Some("haiku")), "spec", Some("sonnet")),
+            vec![Some("haiku".into())]
+        );
+        assert_eq!(
+            at(cand("claude", None), "spec", Some("sonnet")),
+            vec![Some("opus".into())]
+        );
+        assert_eq!(
+            at(cand("claude", None), "implement", Some("haiku")),
+            vec![Some("haiku".into())]
+        );
+        assert_eq!(
+            at(cand("claude", None), "implement", None),
+            vec![Some("sonnet".into())]
+        );
+        assert_eq!(
+            at(cand("claude", None), "triage", None),
+            vec![Some("haiku".into())]
+        );
+    }
+
+    #[test]
+    fn a_job_model_never_reaches_non_claude_candidates() {
+        let config = model_config();
+        let got = resolved(
+            &config,
+            vec![
+                cand("opencode", None),
+                cand("agy", None),
+                cand("claude", None),
+            ],
+            "implement",
+            Some("sonnet"),
+            Some("haiku"),
+        );
+        assert_eq!(got[0], None, "opencode picks its own default");
+        assert_eq!(
+            got[1],
+            Some("gemini-pro".to_owned()),
+            "agy keeps its [[models]] row"
+        );
+        assert_eq!(got[2], Some("sonnet".to_owned()));
+    }
+
+    #[test]
+    fn a_candidate_whose_agent_is_not_in_config_keeps_its_rule_model_and_gets_no_default() {
+        let config = model_config();
+        let got = resolved(
+            &config,
+            vec![cand("ghost", None), cand("ghost", Some("x/y"))],
+            "implement",
+            Some("sonnet"),
+            Some("haiku"),
+        );
+        assert_eq!(got, vec![None, Some("x/y".to_owned())]);
+    }
+
+    #[test]
+    fn skipped_candidates_resolve_models_with_the_same_job_model_rules() {
+        let config = model_config();
+        let routed = resolve_models(
+            &config,
+            Routed {
+                candidates: Vec::new(),
+                skipped: vec![(cand("claude", None), Skip::Exhausted { until_ms: 5 })],
+            },
+            &ModelInputs {
+                stage: "implement",
+                job_model: Some("gemini-flash"),
+                ..ModelInputs::default()
+            },
+        );
+        assert_ne!(routed.skipped[0].0.model.as_deref(), Some("gemini-flash"));
     }
 }

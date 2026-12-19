@@ -428,9 +428,12 @@ fn plan_of(rig: &Rig, names: &[&str]) -> Result<()> {
 }
 
 mod decider;
+mod lease;
 mod memorize;
 mod merge;
+mod park;
 mod pipeline;
 mod quota;
 mod resilience;
+mod restart;
 mod ship;

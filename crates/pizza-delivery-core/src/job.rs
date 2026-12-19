@@ -46,7 +46,12 @@ pub struct Job {
 }
 
 fn next_state(current: JobState, payload: &EventPayload) -> JobState {
-    if current == JobState::Cancelled {
+    // A finished job stays finished: a stale run that outlives its lease can
+    // still append events, and they must not resurrect the job.
+    if matches!(
+        current,
+        JobState::Cancelled | JobState::Failed | JobState::Completed | JobState::NeedsHuman
+    ) {
         return current;
     }
     match payload {
@@ -258,5 +263,137 @@ mod tests {
         }
         assert_eq!(fold(&[event]).and_then(|j| j.options), Some(options));
         assert_eq!(fold(&[submitted(1)]).and_then(|j| j.options), None);
+    }
+
+    // Terminal-state scenario model. A terminal event ends the job; no later
+    // event (a stale agent run can keep appending) may change the folded state.
+    //
+    // terminal event | any late event: JobParked, StageSucceeded, StageRetried,
+    //                | StageClaimed, AgentFinished, QuotaSignal, AgentFellBack,
+    //                | JobFailed again
+    // ---------------+------------------------------------------------------
+    // JobFailed      | Failed     (next_claim == None)
+    // JobCancelled   | Cancelled  (next_claim == None)
+    // JobCompleted   | Completed  (next_claim == None)
+    // JobNeedsHuman  | NeedsHuman (next_claim == None)
+    //
+    // fold_stages: stage views stay as they were at the terminal event.
+    fn late_events() -> Vec<(&'static str, EventPayload)> {
+        vec![
+            (
+                "job-parked",
+                EventPayload::JobParked {
+                    until_ms: 5,
+                    reason: "q".into(),
+                },
+            ),
+            ("stage-succeeded", EventPayload::StageSucceeded {}),
+            (
+                "stage-retried",
+                EventPayload::StageRetried {
+                    reason: "r".into(),
+                    cause: Default::default(),
+                },
+            ),
+            (
+                "stage-claimed",
+                EventPayload::StageClaimed {
+                    holder: "w".into(),
+                    attempt: 2,
+                    lease_expires_ms: 9,
+                },
+            ),
+            (
+                "agent-finished",
+                EventPayload::AgentFinished {
+                    usage: Default::default(),
+                },
+            ),
+            (
+                "quota-signal",
+                EventPayload::QuotaSignal {
+                    agent: "claude".into(),
+                    model: None,
+                    status: crate::quota::QuotaStatus::Exhausted,
+                    utilization_permille: None,
+                    resets_at_ms: Some(5),
+                    reset_known: true,
+                },
+            ),
+            (
+                "agent-fell-back",
+                EventPayload::AgentFellBack {
+                    agent: "codex".into(),
+                    reason: "quota".into(),
+                },
+            ),
+            (
+                "job-failed-again",
+                EventPayload::JobFailed {
+                    reason: "again".into(),
+                },
+            ),
+        ]
+    }
+
+    fn terminal_events() -> Vec<(EventPayload, JobState)> {
+        vec![
+            (
+                EventPayload::JobFailed { reason: "x".into() },
+                JobState::Failed,
+            ),
+            (EventPayload::JobCancelled {}, JobState::Cancelled),
+            (EventPayload::JobCompleted {}, JobState::Completed),
+            (
+                EventPayload::JobNeedsHuman { reason: "x".into() },
+                JobState::NeedsHuman,
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_terminal_state_sticks_whatever_late_event_follows() {
+        let mut broken = Vec::new();
+        for (terminal, expected) in terminal_events() {
+            for (name, late) in late_events() {
+                let history = [submitted(1), after(2, terminal.clone()), after(3, late)];
+                let got = fold(&history).map(|j| j.state);
+                if got != Some(expected) {
+                    broken.push(format!("{expected:?} then {name} folded to {got:?}"));
+                }
+            }
+        }
+        assert!(broken.is_empty(), "terminal state resurrected: {broken:#?}");
+    }
+
+    #[test]
+    fn a_failed_job_hit_by_a_stale_agent_runs_events_never_looks_parked() {
+        let history = [
+            submitted(1),
+            after(
+                2,
+                EventPayload::StageClaimed {
+                    holder: "w".into(),
+                    attempt: 1,
+                    lease_expires_ms: 9,
+                },
+            ),
+            after(3, EventPayload::JobFailed { reason: "x".into() }),
+            after(
+                4,
+                EventPayload::AgentFellBack {
+                    agent: "codex".into(),
+                    reason: "quota".into(),
+                },
+            ),
+            after(
+                5,
+                EventPayload::JobParked {
+                    until_ms: 99,
+                    reason: "q".into(),
+                },
+            ),
+        ];
+        assert_eq!(fold(&history).map(|j| j.state), Some(JobState::Failed));
     }
 }

@@ -164,3 +164,98 @@ fn an_invalid_routing_config_stops_the_daemon_before_it_serves_anything() -> Tes
     assert!(cli.stderr.contains("ghost"), "stderr was: {}", cli.stderr);
     Ok(())
 }
+
+const UNKNOWN_MODEL_AGENT: &str = r#"#!/bin/sh
+echo '{"type":"result","is_error":true,"subtype":"success","terminal_reason":"api_error","api_error_status":404,"result":"There is an issue with the selected model. It may not exist or you may not have access to it."}'
+exit 1
+"#;
+
+const ONE_CLAUDE: &str = r#"
+[agents.solo]
+adapter = "claude"
+command = "{root}/solo"
+
+[[rules]]
+chain = [{ agent = "solo" }]
+"#;
+
+#[test]
+fn an_unknown_model_404_fails_the_job_and_never_parks_it_as_quota() -> TestResult {
+    let h = Harness::with_routing(&[("solo", UNKNOWN_MODEL_AGENT)], ONE_CLAUDE)?;
+    let id = h.submit_in_repo("do the thing")?;
+
+    let job = h.wait_for_state(&id, &["failed", "waiting-for-quota", "completed"])?;
+
+    assert_eq!(
+        job["state"], "failed",
+        "a 404 is not a quota problem: {job}"
+    );
+    let kinds = kinds(&h, &id)?;
+    assert!(!kinds.contains(&"job-parked".to_owned()), "{kinds:?}");
+    assert!(!kinds.contains(&"quota-signal".to_owned()), "{kinds:?}");
+    Ok(())
+}
+
+#[test]
+fn an_unknown_model_404_on_the_first_candidate_falls_back_and_completes() -> TestResult {
+    let h = Harness::with_routing(
+        &[
+            ("first", UNKNOWN_MODEL_AGENT),
+            ("second", &VALID_HANDOFF_AGENT),
+        ],
+        TWO_CLAUDES,
+    )?;
+    let id = h.submit_in_repo("do the thing")?;
+
+    let job = h.wait_for_end(&id)?;
+
+    assert_eq!(job["state"], "completed");
+    assert!(!kinds(&h, &id)?.contains(&"quota-signal".to_owned()));
+    Ok(())
+}
+
+#[test]
+fn aliases_and_agent_pins_are_accepted_at_submit() -> TestResult {
+    let h = Harness::with_routing(&[("solo", &VALID_HANDOFF_AGENT)], ONE_CLAUDE)?;
+    let repo = h.repo()?;
+
+    for model in [
+        "fast",
+        "balanced",
+        "deep",
+        "claude:haiku",
+        "agy:gemini-4-hydrogen-low",
+    ] {
+        let cli = h.run(&[
+            "--repo",
+            &repo.to_string_lossy(),
+            "--model",
+            model,
+            "do the thing",
+        ])?;
+        assert_eq!(
+            cli.code, 0,
+            "--model {model}: {} {}",
+            cli.stdout, cli.stderr
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_valid_claude_job_model_is_accepted_at_submit() -> TestResult {
+    let h = Harness::with_routing(&[("solo", &VALID_HANDOFF_AGENT)], ONE_CLAUDE)?;
+    let repo = h.repo()?;
+
+    for model in ["sonnet", "haiku", "claude-opus-5-5"] {
+        let cli = h.run(&[
+            "--repo",
+            &repo.to_string_lossy(),
+            "--model",
+            model,
+            "do the thing",
+        ])?;
+        assert_eq!(cli.code, 0, "model {model}: {}", cli.stderr);
+    }
+    Ok(())
+}

@@ -181,14 +181,14 @@ function SubmitModal({ visible, onClose, onSubmitted }: { visible: boolean; onCl
               </FormField>
               <FormField
                 label="Model"
-                description="Model for every stage, e.g. haiku or sonnet (Claude), gemini-flash (agy), deepseek/chat (opencode). Empty lets routing choose; applies to Claude agents."
+                description="A Claude name (haiku, sonnet, opus), an alias (fast, balanced, deep) or agent:model. Per stage: implement=opencode:opencode/deepseek-v4.1-flash-free puts that agent first for the stage and falls back down the chain. Combine with commas. Empty lets routing choose."
               >
                 <Autosuggest
                   value={fields.model}
                   onChange={({ detail }) => set({ model: detail.value })}
                   options={MODEL_SUGGESTIONS}
                   enteredTextLabel={(value) => `Use "${value}"`}
-                  placeholder="haiku, gemini-flash, deepseek/chat or full model id"
+                  placeholder="balanced,implement=opencode:opencode/deepseek-v4.1-flash-free"
                   empty="No matching suggestion"
                 />
               </FormField>

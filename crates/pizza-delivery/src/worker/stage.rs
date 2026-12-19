@@ -10,7 +10,7 @@ impl Worker<'_> {
             if waited >= interval {
                 waited = Duration::ZERO;
                 let expires = self.env.now_ms() + self.config.lease_ttl_ms;
-                let _ = self.with_store(|s| s.heartbeat(stage_id, expires));
+                let _ = self.with_store(|s| s.heartbeat(stage_id, &self.config.holder, expires));
             }
         }
     }
@@ -95,6 +95,27 @@ impl Worker<'_> {
             }
             Err(e) => return Ok(Verdict::Fail(format!("routing: {e}"))),
         };
+        if let Some(name) = job.options.as_ref().and_then(|o| o.model.as_deref()) {
+            if claimed.n == 1 && claimed.attempt == 1 && !self.routing.job_model_known(name) {
+                self.append(
+                    &job.id,
+                    Some(&claimed.stage_id),
+                    EventPayload::FeedbackRecorded {
+                        kind: "assumption".to_owned(),
+                        severity: "medium".to_owned(),
+                        text: format!(
+                            "The job model {name:?} names no model for any configured agent \
+                             (use a Claude name, an alias such as fast, balanced or deep, or \
+                             agent:model), so routing picked the models."
+                        ),
+                        confidence: None,
+                        alternatives: vec![],
+                        evidence: None,
+                        impact: Some("the stages run on the routing file's models".to_owned()),
+                    },
+                )?;
+            }
+        }
         let mut waits: Vec<i64> = routed
             .skipped
             .iter()
@@ -318,19 +339,12 @@ impl Worker<'_> {
             egress_log: egress_log.clone(),
         };
         let started = self.env.now_ms();
-        let stop = AtomicBool::new(false);
-        let output = std::thread::scope(|scope| {
-            let beat = scope.spawn(|| self.beat(&claimed.stage_id, &stop));
-            let result = agent.run(&invocation, &mut |pid| {
-                let start = start_ticks(pid).unwrap_or_default();
-                let _ = self.with_store(|s| s.set_lease_process(&claimed.stage_id, pid, start));
-                if self.cancelled(&job.id) {
-                    terminate_group(pid);
-                }
-            });
-            stop.store(true, Ordering::SeqCst);
-            let _ = beat.join();
-            result
+        let output = agent.run(&invocation, &mut |pid| {
+            let start = start_ticks(pid).unwrap_or_default();
+            let _ = self.with_store(|s| s.set_lease_process(&claimed.stage_id, pid, start));
+            if self.cancelled(&job.id) {
+                terminate_group(pid);
+            }
         });
         let requested = std::fs::read_to_string(&egress_log).unwrap_or_default();
         let blocked = blocked_hosts(&sandbox.egress_allowlist, &requested);

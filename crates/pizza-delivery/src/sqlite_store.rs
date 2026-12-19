@@ -279,15 +279,17 @@ fn lease_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExpiredLease> {
     })
 }
 
-fn running_slots(conn: &Connection) -> Result<Vec<Slot>, StoreError> {
+/// Slots held by live leases. An expired lease frees its slot at once; its
+/// holder is a zombie that `reap` has yet to clear.
+fn running_slots(conn: &Connection, now_ms: i64) -> Result<Vec<Slot>, StoreError> {
     let mut stmt = conn
         .prepare(
             "SELECT COALESCE(j.repo, ''), COALESCE(l.agent, '') FROM leases l
-             JOIN jobs j ON j.id = l.job_id",
+             JOIN jobs j ON j.id = l.job_id WHERE l.expires_ms > ?1",
         )
         .map_err(backend)?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map(params![now_ms], |r| {
             Ok(Slot {
                 repo: r.get(0)?,
                 agent: r.get(1)?,
@@ -314,8 +316,13 @@ fn lease_effects(tx: &Transaction<'_>, event: &Event) -> Result<(), StoreError> 
             )
             .map(|_| ())
             .map_err(backend),
-        EventPayload::LeaseExpired { .. } | EventPayload::LeaseReleased { .. } => tx
-            .execute("DELETE FROM leases WHERE stage_id = ?1", params![stage_id])
+        // Only the holder named in the event gives up the lease, so a late
+        // release from a fenced-out holder cannot drop the new holder's.
+        EventPayload::LeaseExpired { holder } | EventPayload::LeaseReleased { holder } => tx
+            .execute(
+                "DELETE FROM leases WHERE stage_id = ?1 AND holder = ?2",
+                params![stage_id, holder],
+            )
             .map(|_| ())
             .map_err(backend),
         _ => Ok(()),
@@ -443,6 +450,39 @@ impl Store for SqliteStore {
             tx.commit().map_err(backend)?;
             return Ok(event);
         }
+        if let Some(stage_id) = event.stage_id.as_deref() {
+            let finished = load_job(&tx, &event.job_id)?
+                .map(|j| j.state)
+                .filter(|state| {
+                    matches!(
+                        state,
+                        JobState::Failed | JobState::Completed | JobState::NeedsHuman
+                    )
+                });
+            // A finished job still takes a lease event that clears a lease
+            // row that exists; everything else is a stale run's late write.
+            let clears_live_lease = match &event.payload {
+                EventPayload::LeaseExpired { holder } | EventPayload::LeaseReleased { holder } => {
+                    tx.query_row(
+                        "SELECT COUNT(*) FROM leases WHERE stage_id = ?1 AND holder = ?2",
+                        params![stage_id, holder],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(backend)?
+                        > 0
+                }
+                _ => false,
+            };
+            if let (Some(state), false) = (finished, clears_live_lease) {
+                return Err(StoreError::Fenced(format!(
+                    "{} for stage {} of {} job {}",
+                    event.payload.kind(),
+                    stage_id,
+                    state.as_str(),
+                    event.job_id
+                )));
+            }
+        }
         let (event, _) = append_in(&tx, event)?;
         tx.commit().map_err(backend)?;
         Ok(event)
@@ -474,7 +514,7 @@ impl Store for SqliteStore {
                 repo: job.repo.clone().unwrap_or_default(),
             })
             .collect();
-        let running = running_slots(&self.conn)?;
+        let running = running_slots(&self.conn, request.now_ms)?;
         let Some(chosen) = pick(&candidates, &running, &request.agent, request.caps) else {
             return Ok(None);
         };
@@ -486,7 +526,34 @@ impl Store for SqliteStore {
             .existing_stage_id
             .clone()
             .unwrap_or_else(|| request.stage_id.clone());
-        let tx = self.conn.transaction().map_err(backend)?;
+        // Immediate: take the write lock up front, so a racing daemon waits
+        // out the busy timeout instead of failing the read-to-write upgrade.
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        // The plan above was read before the write lock: another daemon may
+        // have claimed this stage or taken the last slot since. Check again
+        // under the lock and give way if so.
+        let fresh = timeline_in(&tx, &job.id)?;
+        match next_claim(&fresh, request.now_ms) {
+            Some(again)
+                if again.n == plan.n
+                    && again.name == plan.name
+                    && again.attempt == plan.attempt
+                    && again.existing_stage_id == plan.existing_stage_id => {}
+            _ => return Ok(None),
+        }
+        let here = [Candidate {
+            job_id: job.id.clone(),
+            priority: job.priority,
+            submitted_at_ms: job.submitted_at_ms,
+            repo: job.repo.clone().unwrap_or_default(),
+        }];
+        let held = running_slots(&tx, request.now_ms)?;
+        if pick(&here, &held, &request.agent, request.caps).is_none() {
+            return Ok(None);
+        }
         if plan.existing_stage_id.is_none() {
             append_in(
                 &tx,
@@ -533,11 +600,16 @@ impl Store for SqliteStore {
         }))
     }
 
-    fn heartbeat(&mut self, stage_id: &str, expires_ms: i64) -> Result<(), StoreError> {
+    fn heartbeat(
+        &mut self,
+        stage_id: &str,
+        holder: &str,
+        expires_ms: i64,
+    ) -> Result<(), StoreError> {
         self.conn
             .execute(
-                "UPDATE leases SET expires_ms = ?2 WHERE stage_id = ?1",
-                params![stage_id, expires_ms],
+                "UPDATE leases SET expires_ms = ?3 WHERE stage_id = ?1 AND holder = ?2",
+                params![stage_id, holder, expires_ms],
             )
             .map(|_| ())
             .map_err(backend)
@@ -797,7 +869,7 @@ mod tests {
         let claimed = s.claim_stage(claim_request("a", 100))?.ok_or("no claim")?;
         assert!(s.expired_leases(1099)?.is_empty());
 
-        s.heartbeat(&claimed.stage_id, 5000)?;
+        s.heartbeat(&claimed.stage_id, "w1", 5000)?;
 
         assert!(s.expired_leases(4999)?.is_empty());
         assert_eq!(s.expired_leases(5000)?.len(), 1);
@@ -862,6 +934,121 @@ mod tests {
         let jobs = s.list_jobs()?;
         assert_eq!(jobs[0].options, Some(options));
         assert_eq!(jobs[1].options, None);
+        Ok(())
+    }
+
+    // Store-level terminal scenario model: for a job whose ledger holds a
+    // terminal event (JobFailed, JobCancelled, JobCompleted, JobNeedsHuman)
+    // followed by late events (AgentFellBack, JobParked), claim_stage must
+    // return None, append no events, and list_jobs must keep the terminal
+    // state (never WaitingForQuota).
+    fn append(
+        s: &mut SqliteStore,
+        id: &str,
+        tag: &str,
+        payload: EventPayload,
+    ) -> Result<(), StoreError> {
+        s.append_event(NewEvent {
+            id: format!("E-{id}-{tag}"),
+            job_id: JobId::new(id),
+            stage_id: None,
+            ts_ms: 50,
+            actor: Actor::Daemon,
+            payload,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn claim_stage_skips_finished_jobs_and_never_lists_them_as_waiting_for_quota(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let terminals = [
+            (
+                "failed",
+                JobState::Failed,
+                EventPayload::JobFailed { reason: "x".into() },
+            ),
+            (
+                "cancelled",
+                JobState::Cancelled,
+                EventPayload::JobCancelled {},
+            ),
+            (
+                "completed",
+                JobState::Completed,
+                EventPayload::JobCompleted {},
+            ),
+            (
+                "needs-human",
+                JobState::NeedsHuman,
+                EventPayload::JobNeedsHuman { reason: "x".into() },
+            ),
+        ];
+        let mut broken = Vec::new();
+        for (name, expected, terminal) in terminals {
+            let (_d, mut s) = store()?;
+            let id = format!("J-{name}");
+            s.enqueue_job(new_job(&id, Some("/r")))?;
+            append(&mut s, &id, "term", terminal)?;
+            append(
+                &mut s,
+                &id,
+                "fell",
+                EventPayload::AgentFellBack {
+                    agent: "codex".into(),
+                    reason: "quota".into(),
+                },
+            )?;
+            append(
+                &mut s,
+                &id,
+                "park",
+                EventPayload::JobParked {
+                    until_ms: 60,
+                    reason: "q".into(),
+                },
+            )?;
+            let state = s.list_jobs()?.first().map(|j| j.state);
+            if state != Some(expected) {
+                broken.push(format!("{name}: listed as {state:?}"));
+            }
+            let before = kinds(&s, &id)?;
+            if let Some(c) = s.claim_stage(claim_request("a", 1_000))? {
+                broken.push(format!("{name}: claimed {:?}", c.name));
+            }
+            if kinds(&s, &id)? != before {
+                broken.push(format!("{name}: claim attempt appended events"));
+            }
+        }
+        assert!(broken.is_empty(), "finished jobs resurrected: {broken:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_finished_job_does_not_block_a_live_job_from_being_claimed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_d, mut s) = store()?;
+        s.enqueue_job(job_with("DEAD", "/r", Priority::High, 1))?;
+        append(
+            &mut s,
+            "DEAD",
+            "f",
+            EventPayload::JobFailed { reason: "x".into() },
+        )?;
+        append(
+            &mut s,
+            "DEAD",
+            "p",
+            EventPayload::JobParked {
+                until_ms: 60,
+                reason: "q".into(),
+            },
+        )?;
+        s.enqueue_job(job_with("LIVE", "/r2", Priority::Low, 2))?;
+        let claimed = s
+            .claim_stage(claim_request("a", 1_000))?
+            .ok_or("nothing claimed")?;
+        assert_eq!(claimed.job.id, JobId::new("LIVE"));
         Ok(())
     }
 }

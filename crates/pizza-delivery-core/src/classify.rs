@@ -80,7 +80,19 @@ pub fn mentions_quota(text: &str) -> bool {
 }
 
 fn overloaded(status: u64) -> bool {
-    matches!(status, 500 | 502 | 503 | 504 | 529)
+    matches!(status, 408 | 500 | 502 | 503 | 504 | 529)
+}
+
+/// Statuses where the request itself was refused: retrying the same call
+/// cannot help and no quota is involved (unknown model, bad key, bad call).
+fn client_error(status: u64) -> bool {
+    matches!(status, 400 | 401 | 403 | 404)
+}
+
+/// True when the text carries a transient HTTP status as a standalone number.
+fn mentions_transient_status(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w.parse::<u64>().is_ok_and(overloaded))
 }
 
 fn claude_failure(run: &AgentRun, exit_code: Option<i32>, raw_text: &str) -> Option<Failure> {
@@ -105,19 +117,30 @@ fn claude_failure(run: &AgentRun, exit_code: Option<i32>, raw_text: &str) -> Opt
         Outcome::Failed { reason, .. } => {
             let status = run.api_error_status;
             let text = run.result_text.as_deref().unwrap_or_default();
-            Some(
-                if rejected.is_some()
-                    || status == Some(429)
-                    || mentions_quota(text)
-                    || mentions_quota(reason)
-                {
-                    quota(reason.clone())
-                } else if status.is_some_and(overloaded) {
-                    Failure::Transient(reason.clone())
-                } else {
-                    Failure::ProviderError(reason.clone())
-                },
-            )
+            // The provider's own message says why (for example which model
+            // was unknown); the status alone does not.
+            let detail = text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_default();
+            let detailed = if detail.is_empty() {
+                reason.clone()
+            } else {
+                format!("{reason}: {}", detail.chars().take(200).collect::<String>())
+            };
+            Some(if status == Some(429) {
+                quota(reason.clone())
+            } else if status.is_some_and(client_error) {
+                // A refused call never parks the job as quota, whatever the
+                // body says or whichever window is exhausted.
+                Failure::ProviderError(detailed)
+            } else if rejected.is_some() || mentions_quota(text) || mentions_quota(reason) {
+                quota(reason.clone())
+            } else if status.is_some_and(overloaded) {
+                Failure::Transient(detailed)
+            } else {
+                Failure::ProviderError(detailed)
+            })
         }
     }
 }
@@ -203,6 +226,9 @@ fn reactive(kind: AdapterKind, run: &RawRun<'_>) -> Option<Failure> {
                     resets_at_ms: None,
                     reason,
                 });
+            }
+            if mentions_transient_status(&combined) {
+                return Some(Failure::Transient(reason));
             }
             let known_provider_failure = match kind {
                 AdapterKind::Opencode => has_error_event(run.stdout),
@@ -532,5 +558,211 @@ mod tests {
         );
         assert!(matches!(silent.failure, Some(Failure::Crash(_))));
         assert!(matches!(signalled.failure, Some(Failure::Crash(_))));
+    }
+
+    // Scenario model: HTTP/API status -> expected Failure kind -> job outcome.
+    //
+    // status | claude (no obs)  | claude + rejected obs | quota-ish body      | job outcome
+    // -------+------------------+-----------------------+---------------------+-------------------
+    // 400    | ProviderError    | not Quota             | not Quota           | fall back, then fail
+    // 401    | Config/Provider  | not Quota             | not Quota           | fall back, then fail
+    // 403    | Config/Provider  | not Quota             | (ambiguous, unasserted) | fall back, then fail
+    // 404    | Config/Provider  | not Quota             | not Quota           | fall back, then fail, NEVER park
+    // 408    | Transient        | (unasserted)          | (unasserted)        | retry
+    // 429    | Quota            | Quota (+reset)        | Quota               | park until reset
+    // 500    | Transient        | (unasserted)          | (unasserted)        | retry
+    // 502/503/504/529 | Transient | (unasserted)        | (unasserted)        | retry
+    //
+    // Reactive adapters (opencode, agy, hermes) have no structured status: the
+    // text of a non-zero exit is all there is. 429 text is Quota (not hermes);
+    // 404 / unknown-model text is ProviderError or Config, never Quota.
+    // Parking is decided in worker/stage.rs from Quota only (see the
+    // integration tests in crates/pizza-delivery/tests/routing.rs).
+
+    fn claude_status(status: u64, body: &str, rejected: bool) -> Classified {
+        let mut stdout = String::new();
+        if rejected {
+            stdout.push_str("{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":2000}}\n");
+        }
+        stdout.push_str(&format!(
+            "{{\"type\":\"result\",\"is_error\":true,\"terminal_reason\":\"api_error\",\"api_error_status\":{status},\"result\":{}}}\n",
+            serde_json::Value::String(body.to_owned())
+        ));
+        classify(
+            AdapterKind::Claude,
+            &RawRun {
+                exit_code: Some(1),
+                stdout: &stdout,
+                stderr: "",
+                timed_out: false,
+            },
+            None,
+        )
+    }
+
+    fn is_quota(c: &Classified) -> bool {
+        matches!(c.failure, Some(Failure::QuotaExhausted { .. }))
+    }
+
+    fn is_terminal_non_quota(c: &Classified) -> bool {
+        matches!(
+            c.failure,
+            Some(Failure::Config(_)) | Some(Failure::ProviderError(_))
+        )
+    }
+
+    #[test]
+    fn claude_client_error_statuses_are_terminal_non_quota_failures() {
+        for status in [400, 401, 403, 404] {
+            let c = claude_status(status, "request failed", false);
+            assert!(
+                is_terminal_non_quota(&c),
+                "status {status}: {:?}",
+                c.failure
+            );
+        }
+    }
+
+    #[test]
+    fn claude_404_unknown_model_with_no_rate_limit_event_is_never_quota() {
+        let c = claude_status(
+            404,
+            "There's an issue with the selected model (gemini-flash). It may not exist or you may not have access to it.",
+            false,
+        );
+        assert!(is_terminal_non_quota(&c), "{:?}", c.failure);
+    }
+
+    #[test]
+    fn claude_404_with_quota_sounding_body_is_still_not_quota() {
+        for body in [
+            "model not found; check your quota settings",
+            "unknown model: rate limit tier does not include it",
+            "404 resource_exhausted? no: the model does not exist",
+        ] {
+            let c = claude_status(404, body, false);
+            assert!(!is_quota(&c), "body {body:?} parked as {:?}", c.failure);
+        }
+    }
+
+    #[test]
+    fn claude_400_and_401_with_quota_sounding_body_are_not_quota() {
+        for status in [400, 401] {
+            let c = claude_status(status, "invalid request: quota field is malformed", false);
+            assert!(!is_quota(&c), "status {status}: {:?}", c.failure);
+        }
+    }
+
+    #[test]
+    fn claude_client_errors_alongside_a_rejected_window_are_not_quota() {
+        // A rejected observation describes a window, not why this call failed.
+        for status in [400, 401, 403, 404] {
+            let c = claude_status(status, "model not found", true);
+            assert!(!is_quota(&c), "status {status}: {:?}", c.failure);
+        }
+    }
+
+    #[test]
+    fn claude_429_is_quota_with_or_without_an_observation_and_body_text() {
+        for rejected in [false, true] {
+            for body in [
+                "",
+                "too many requests",
+                "Number of request tokens has exceeded your quota",
+            ] {
+                let c = claude_status(429, body, rejected);
+                assert!(
+                    is_quota(&c),
+                    "rejected={rejected} body={body:?}: {:?}",
+                    c.failure
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_408_and_server_statuses_are_transient_not_quota() {
+        for status in [408, 500, 502, 503, 504, 529] {
+            let c = claude_status(status, "upstream failure", false);
+            assert!(
+                matches!(c.failure, Some(Failure::Transient(_))),
+                "status {status}: {:?}",
+                c.failure
+            );
+        }
+    }
+
+    #[test]
+    fn claude_failure_reason_carries_the_provider_message_not_just_the_status() {
+        let c = claude_status(404, "model gemini-flash not found", false);
+        let reason = c.failure.map(|f| f.reason()).unwrap_or_default();
+        assert!(reason.contains("gemini-flash"), "reason was {reason:?}");
+    }
+
+    #[test]
+    fn reactive_adapters_never_read_a_404_or_unknown_model_as_quota() {
+        for kind in [AdapterKind::Opencode, AdapterKind::Agy, AdapterKind::Hermes] {
+            for text in [
+                "Error: 404 model gemini-flash not found",
+                "ProviderModelNotFoundError: unknown model sonnet",
+                "HTTP 404: model does not exist or you lack access",
+            ] {
+                let c = classify(
+                    kind,
+                    &RawRun {
+                        exit_code: Some(1),
+                        stdout: "",
+                        stderr: text,
+                        timed_out: false,
+                    },
+                    None,
+                );
+                assert!(
+                    c.failure.is_some() && !is_quota(&c),
+                    "{kind:?} {text:?}: {:?}",
+                    c.failure
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reactive_adapters_read_429_text_as_quota_except_hermes() {
+        for kind in [AdapterKind::Opencode, AdapterKind::Agy] {
+            let c = classify(
+                kind,
+                &RawRun {
+                    exit_code: Some(1),
+                    stdout: "",
+                    stderr: "HTTP 429 Too Many Requests",
+                    timed_out: false,
+                },
+                None,
+            );
+            assert!(is_quota(&c), "{kind:?}: {:?}", c.failure);
+        }
+    }
+
+    #[test]
+    fn reactive_adapters_treat_5xx_and_408_text_as_retryable_not_quota() {
+        for kind in [AdapterKind::Opencode, AdapterKind::Agy] {
+            for status in [408, 500, 502, 503, 529] {
+                let c = classify(
+                    kind,
+                    &RawRun {
+                        exit_code: Some(1),
+                        stdout: "",
+                        stderr: &format!("HTTP {status} upstream failure"),
+                        timed_out: false,
+                    },
+                    None,
+                );
+                assert!(
+                    matches!(c.failure, Some(Failure::Transient(_))),
+                    "{kind:?} {status}: {:?}",
+                    c.failure
+                );
+            }
+        }
     }
 }

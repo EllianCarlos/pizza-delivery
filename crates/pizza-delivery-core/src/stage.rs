@@ -89,7 +89,22 @@ pub struct ClaimPlan {
 }
 
 pub fn fold_stages(events: &[Event]) -> Vec<StageView> {
+    // Once the job finished, the stages stay as they were: late events from
+    // a stale run must not move them. After a cancel only the running
+    // stage's own failure still lands, since the worker records it after.
+    let mut frozen = false;
+    let mut cancelled = false;
     events.iter().fold(Vec::new(), |mut stages, event| {
+        if frozen || (cancelled && !matches!(event.payload, EventPayload::StageFailed { .. })) {
+            return stages;
+        }
+        match event.payload {
+            EventPayload::JobFailed { .. }
+            | EventPayload::JobCompleted {}
+            | EventPayload::JobNeedsHuman { .. } => frozen = true,
+            EventPayload::JobCancelled {} => cancelled = true,
+            _ => {}
+        }
         let Some(stage_id) = event.stage_id.as_deref() else {
             return stages;
         };
@@ -468,5 +483,245 @@ mod tests {
             next_claim(&events, 0).map(|p| (p.n, p.name)),
             Some((4, "review".to_owned()))
         );
+    }
+
+    fn cancelled(seq: u64) -> Event {
+        ev(seq, None, EventPayload::JobCancelled {})
+    }
+
+    fn attempt_after(events: &[Event]) -> Option<u32> {
+        next_claim(events, i64::MAX).map(|p| p.attempt)
+    }
+
+    #[test]
+    fn a_park_whose_until_is_now_or_in_the_past_is_claimable() {
+        for until in [-5, 0, 999, 1_000] {
+            let events = [submitted(), planned(), claimed(3, 1), parked(4, until)];
+            assert_eq!(
+                next_claim(&events, 1_000).map(|p| p.attempt),
+                Some(1),
+                "until {until}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_latest_of_two_parks_wins_even_if_earlier() {
+        let events = [
+            submitted(),
+            planned(),
+            claimed(3, 1),
+            parked(4, 5_000),
+            parked(5, 2_000),
+        ];
+        assert!(next_claim(&events, 1_999).is_none());
+        assert!(next_claim(&events, 2_000).is_some());
+    }
+
+    #[test]
+    fn two_parks_in_a_row_do_not_underflow_the_attempt_counter() {
+        let events = [
+            submitted(),
+            planned(),
+            claimed(3, 1),
+            parked(4, 10),
+            parked(5, 10),
+        ];
+        let stages = fold_stages(&events);
+        assert_eq!(stages.first().map(|s| s.attempt), Some(0));
+        assert_eq!(attempt_after(&events), Some(1));
+    }
+
+    #[test]
+    fn park_after_a_second_claim_restores_the_same_attempt_each_cycle() {
+        let events = [
+            submitted(),
+            planned(),
+            claimed(3, 1),
+            parked(4, 10),
+            claimed(5, 1),
+            parked(6, 20),
+            claimed(7, 1),
+            parked(8, 30),
+        ];
+        assert_eq!(attempt_after(&events), Some(1));
+    }
+
+    #[test]
+    fn parks_never_consume_a_retry_after_a_real_retry() {
+        let retried = ev(
+            4,
+            Some("S1"),
+            EventPayload::StageRetried {
+                reason: "x".into(),
+                cause: Default::default(),
+            },
+        );
+        let events = [
+            submitted(),
+            planned(),
+            claimed(3, 1),
+            retried,
+            claimed(5, 2),
+            parked(6, 10),
+            claimed(7, 2),
+            parked(8, 20),
+        ];
+        assert_eq!(attempt_after(&events), Some(2));
+    }
+
+    #[test]
+    fn a_cancelled_parked_job_is_never_claimable() {
+        let events = [
+            submitted(),
+            planned(),
+            claimed(3, 1),
+            parked(4, 10),
+            cancelled(5),
+        ];
+        assert!(next_claim(&events, 0).is_none());
+        assert!(next_claim(&events, i64::MAX).is_none());
+    }
+
+    // Terminal-state scenario model for next_claim and fold_stages. After any
+    // terminal job event (JobFailed, JobCancelled, JobCompleted, JobNeedsHuman)
+    // and ANY late event (JobParked, StageSucceeded, StageRetried, StageClaimed,
+    // AgentFinished, QuotaSignal, AgentFellBack, JobFailed again):
+    //   next_claim  == None (no resurrection, parked or not, at any now_ms)
+    //   fold_stages == the stage views as they were at the terminal event
+    // (the folded job state matrix lives in job.rs).
+    fn terminal_payloads() -> Vec<(&'static str, EventPayload)> {
+        vec![
+            ("job-failed", EventPayload::JobFailed { reason: "x".into() }),
+            ("job-cancelled", EventPayload::JobCancelled {}),
+            ("job-completed", EventPayload::JobCompleted {}),
+            (
+                "job-needs-human",
+                EventPayload::JobNeedsHuman { reason: "x".into() },
+            ),
+        ]
+    }
+
+    fn late_payloads() -> Vec<(&'static str, EventPayload)> {
+        vec![
+            (
+                "job-parked",
+                EventPayload::JobParked {
+                    until_ms: 1_000,
+                    reason: "q".into(),
+                },
+            ),
+            ("stage-succeeded", EventPayload::StageSucceeded {}),
+            (
+                "stage-retried",
+                EventPayload::StageRetried {
+                    reason: "r".into(),
+                    cause: Default::default(),
+                },
+            ),
+            (
+                "stage-claimed",
+                EventPayload::StageClaimed {
+                    holder: "w".into(),
+                    attempt: 2,
+                    lease_expires_ms: 10,
+                },
+            ),
+            (
+                "agent-finished",
+                EventPayload::AgentFinished {
+                    usage: Usage::default(),
+                },
+            ),
+            (
+                "quota-signal",
+                EventPayload::QuotaSignal {
+                    agent: "claude".into(),
+                    model: None,
+                    status: crate::quota::QuotaStatus::Exhausted,
+                    utilization_permille: None,
+                    resets_at_ms: Some(1_000),
+                    reset_known: true,
+                },
+            ),
+            (
+                "agent-fell-back",
+                EventPayload::AgentFellBack {
+                    agent: "codex".into(),
+                    reason: "quota".into(),
+                },
+            ),
+            (
+                "job-failed-again",
+                EventPayload::JobFailed {
+                    reason: "again".into(),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn no_late_event_after_a_terminal_event_makes_the_job_claimable_again() {
+        let mut broken = Vec::new();
+        for (tname, terminal) in terminal_payloads() {
+            for (lname, late) in late_payloads() {
+                let events = [
+                    submitted(),
+                    planned(),
+                    claimed(3, 1),
+                    ev(4, None, terminal.clone()),
+                    ev(5, Some("S1"), late),
+                ];
+                for now in [0, 999, 1_000, 1_000_000] {
+                    if let Some(plan) = next_claim(&events, now) {
+                        broken.push(format!("{tname} then {lname} at {now}: {plan:?}"));
+                    }
+                }
+            }
+        }
+        assert!(broken.is_empty(), "terminal job claimable: {broken:#?}");
+    }
+
+    #[test]
+    fn late_events_after_a_terminal_event_do_not_change_the_stage_views() {
+        let mut broken = Vec::new();
+        for (tname, terminal) in terminal_payloads() {
+            let base = [
+                submitted(),
+                planned(),
+                claimed(3, 1),
+                ev(4, None, terminal.clone()),
+            ];
+            let frozen = fold_stages(&base);
+            for (lname, late) in late_payloads() {
+                let mut events = base.to_vec();
+                events.push(ev(5, Some("S1"), late));
+                if fold_stages(&events) != frozen {
+                    broken.push(format!("{tname} then {lname} changed the stage views"));
+                }
+            }
+        }
+        assert!(broken.is_empty(), "stage views moved: {broken:#?}");
+    }
+
+    #[test]
+    fn a_failed_job_with_a_stale_park_is_not_claimable_even_after_the_park_expires() {
+        let events = [
+            submitted(),
+            planned(),
+            claimed(3, 1),
+            ev(4, None, EventPayload::JobFailed { reason: "x".into() }),
+            ev(
+                5,
+                Some("S1"),
+                EventPayload::AgentFellBack {
+                    agent: "codex".into(),
+                    reason: "quota".into(),
+                },
+            ),
+            parked(6, 1_000),
+        ];
+        assert_eq!(next_claim(&events, 999), None);
+        assert_eq!(next_claim(&events, 1_000), None);
     }
 }
