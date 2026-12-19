@@ -137,9 +137,50 @@ fn remote_config(
     }))
 }
 
+fn remote_env_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("pizza-delivery/remote.env"))
+}
+
+/// `KEY=VALUE` lines; `#` comments, an optional `export `, and one pair of
+/// surrounding quotes are understood.
+fn parse_env_file(text: &str) -> std::collections::HashMap<String, String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            let value = value.trim();
+            let value = ["\"", "'"]
+                .iter()
+                .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
+                .unwrap_or(value);
+            Some((key.trim().to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
 impl Config {
+    /// Process environment first, then `remote.env` in the config directory, so
+    /// a daemon started by any launcher (socket unit, shell, deploy script)
+    /// gets the same remote-access settings instead of silently disabling them.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
+        let file = remote_env_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|text| parse_env_file(&text))
+            .unwrap_or_default();
+        Self::from_lookup(|key| {
+            std::env::var(key)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| file.get(key).cloned().filter(|v| !v.is_empty()))
+        })
     }
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
@@ -487,6 +528,15 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[test]
+    fn env_file_parses_comments_exports_and_quotes() {
+        let m = parse_env_file("# c\nA=1\nexport B=\"two\"\n C = 'x y' \n\nbad\n");
+        assert_eq!(m.get("A").map(String::as_str), Some("1"));
+        assert_eq!(m.get("B").map(String::as_str), Some("two"));
+        assert_eq!(m.get("C").map(String::as_str), Some("x y"));
+        assert_eq!(m.len(), 3);
     }
 
     #[test]
