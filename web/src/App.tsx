@@ -36,7 +36,7 @@ import {
   visibleJobs,
   type Route,
 } from "./model";
-import { buildOptions, emptyOptionFields, MODEL_SUGGESTIONS, type OptionFields } from "./options";
+import { buildOptions, emptyOptionFields, modelSuggestionGroups, type OptionFields } from "./options";
 import { previewSummary, type TriagePreview } from "./triage";
 import { enablePush, pushSupported } from "./push";
 import { ArtifactBrowser, DetailPanel, EventsPanel, InboxPanel } from "./panels";
@@ -186,7 +186,7 @@ function SubmitModal({ visible, onClose, onSubmitted }: { visible: boolean; onCl
                 <Autosuggest
                   value={fields.model}
                   onChange={({ detail }) => set({ model: detail.value })}
-                  options={MODEL_SUGGESTIONS}
+                  options={modelSuggestionGroups()}
                   enteredTextLabel={(value) => `Use "${value}"`}
                   placeholder="balanced,implement=opencode:opencode/deepseek-v4.1-flash-free"
                   empty="No matching suggestion"

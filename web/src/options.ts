@@ -43,13 +43,102 @@ export const MODEL_SUGGESTIONS: { value: string; description: string }[] = [
   { value: "fast", description: "Alias: each agent's cheap model" },
   { value: "balanced", description: "Alias: each agent's everyday model" },
   { value: "deep", description: "Alias: each agent's strongest model" },
-  { value: "agy:gemini-4-hydrogen-medium", description: "Agent pin: agy on this model" },
-  { value: "opencode:opencode/deepseek-v4.1-flash-free", description: "Agent pin: opencode free model" },
+  { value: "claude-opus-5-5", description: "Claude: pinned Opus 5.5" },
+  { value: "claude-sonnet-5-5", description: "Claude: pinned Sonnet 5.5" },
+  { value: "claude-haiku-5-5", description: "Claude: pinned Haiku 5.5" },
+  { value: "agy:gemini-4-neon-low", description: "Agent pin: agy on Gemini Neon (low)" },
+  { value: "agy:gemini-4-neon-medium", description: "Agent pin: agy on Gemini Neon (medium)" },
+  { value: "agy:gemini-4-neon-high", description: "Agent pin: agy on Gemini Neon (high)" },
+  { value: "agy:gemini-4-neon-xhigh", description: "Agent pin: agy on Gemini Neon (xhigh)" },
+  { value: "agy:gemini-4-carbon-low", description: "Agent pin: agy on Gemini Carbon (low)" },
+  { value: "agy:gemini-4-carbon-medium", description: "Agent pin: agy on Gemini Carbon (medium)" },
+  { value: "agy:gemini-4-carbon-high", description: "Agent pin: agy on Gemini Carbon (high)" },
+  { value: "agy:gemini-4-hydrogen-low", description: "Agent pin: agy on Gemini Hydrogen (low)" },
+  { value: "agy:gemini-4-hydrogen-medium", description: "Agent pin: agy on Gemini Hydrogen (medium)" },
+  { value: "agy:gemini-4-hydrogen-high", description: "Agent pin: agy on Gemini Hydrogen (high)" },
+  { value: "agy:gemini-4-hydrogen-xhigh", description: "Agent pin: agy on Gemini Hydrogen (xhigh)" },
+  { value: "agy:gemini-helium-low", description: "Agent pin: agy on Gemini Helium (low)" },
+  { value: "agy:gemini-helium-medium", description: "Agent pin: agy on Gemini Helium (medium)" },
+  { value: "agy:gemini-helium-high", description: "Agent pin: agy on Gemini Helium (high)" },
+  { value: "agy:gemini-helium-xhigh", description: "Agent pin: agy on Gemini Helium (xhigh)" },
+  { value: "agy:gemini-pro-orchestrator-neon", description: "Agent pin: agy orchestrator (Neon)" },
+  { value: "agy:gemini-pro-orchestrator", description: "Agent pin: agy orchestrator (Carbon)" },
+  { value: "agy:claude-opus-5-5-low", description: "Agent pin: agy on Claude Opus 5.5 (low)" },
+  { value: "agy:claude-opus-5-5-medium", description: "Agent pin: agy on Claude Opus 5.5 (medium)" },
+  { value: "agy:claude-opus-5-5-high", description: "Agent pin: agy on Claude Opus 5.5 (high)" },
+  { value: "agy:claude-sonnet-5-5-low", description: "Agent pin: agy on Claude Sonnet 5.5 (low)" },
+  { value: "agy:claude-sonnet-5-5-medium", description: "Agent pin: agy on Claude Sonnet 5.5 (medium)" },
+  { value: "agy:claude-sonnet-5-5-high", description: "Agent pin: agy on Claude Sonnet 5.5 (high)" },
+  { value: "opencode:google/gemini-3.8-flash", description: "Agent pin: opencode on Google gemini-3.8-flash" },
+  { value: "opencode:google/gemini-3.6-flash", description: "Agent pin: opencode on Google gemini-3.6-flash" },
+  { value: "opencode:google/gemini-3.1-pro-preview", description: "Agent pin: opencode on Google gemini-3.1-pro-preview" },
+  { value: "opencode:google/gemini-flash-latest", description: "Agent pin: opencode on Google gemini-flash-latest" },
+  { value: "opencode:google/gemini-pro-latest", description: "Agent pin: opencode on Google gemini-pro-latest" },
+  { value: "opencode:opencode/deepseek-v4.1-flash-free", description: "Agent pin: opencode free model deepseek-v4.1-flash-free" },
+  { value: "opencode:opencode/flint-v1.1-free", description: "Agent pin: opencode free model flint-v1.1-free" },
+  { value: "opencode:opencode/hy4-flash-free", description: "Agent pin: opencode free model hy4-flash-free" },
+  { value: "opencode:opencode/iceman-free", description: "Agent pin: opencode free model iceman-free" },
+  { value: "opencode:opencode/mimo-v2.6-flash-free", description: "Agent pin: opencode free model mimo-v2.6-flash-free" },
+  { value: "opencode:opencode/muse-ember-1.1-free", description: "Agent pin: opencode free model muse-ember-1.1-free" },
+  { value: "opencode:opencode/nemotron-3.5-super-vl-free", description: "Agent pin: opencode free model nemotron-3.5-super-vl-free" },
+  { value: "opencode:opencode/subq-savant-1.4-free", description: "Agent pin: opencode free model subq-savant-1.4-free" },
+  { value: "opencode:opencode/big-pickle", description: "Agent pin: opencode free model big-pickle" },
+  { value: "opencode:ollama/qwen3.5:4b", description: "Agent pin: opencode on local Ollama qwen3.5:4b" },
+  { value: "opencode:ollama/qwen2.5-coder:3b", description: "Agent pin: opencode on local Ollama qwen2.5-coder:3b" },
+  { value: "opencode:ollama/lfm2.5:8b", description: "Agent pin: opencode on local Ollama lfm2.5:8b" },
   {
     value: "implement=opencode:opencode/deepseek-v4.1-flash-free",
     description: "Per stage: opencode free model implements; the rest uses routing",
   },
+  { value: "review=claude:opus", description: "Per stage: Claude Opus reviews; the rest uses routing" },
+  { value: "triage=agy:gemini-4-hydrogen-low", description: "Per stage: agy triages on a cheap model" },
+  {
+    value: "implement=sonnet,review=opus",
+    description: "Combined: Sonnet implements, Opus reviews",
+  },
+  { value: "triage=fast", description: "Per stage: cheap model triages" },
+  { value: "disambiguate=balanced", description: "Per stage: everyday model disambiguates" },
+  { value: "spec=deep", description: "Per stage: strongest model writes the spec" },
+  { value: "investigate=deep", description: "Per stage: strongest model investigates" },
+  { value: "act=balanced", description: "Per stage: everyday model acts" },
+  { value: "implement=balanced", description: "Per stage: everyday model implements" },
+  { value: "fix=sonnet", description: "Per stage: Sonnet fixes review findings" },
+  { value: "review=deep", description: "Per stage: strongest model reviews" },
+  { value: "memorize=fast", description: "Per stage: cheap model memorizes" },
+  { value: "balanced,review=deep", description: "Combined: everyday models, strongest reviews" },
+  { value: "fast,spec=deep,review=deep", description: "Combined: cheap models, strongest spec and review" },
+  {
+    value: "balanced,implement=opencode:opencode/deepseek-v4.1-flash-free,review=opus",
+    description: "Combined: free model implements, Opus reviews, the rest everyday",
+  },
 ];
+
+/** Suggestions worth reaching for first; shown as their own group in the dropdown. */
+export const RECOMMENDED_MODELS: readonly string[] = [
+  "balanced",
+  "fast",
+  "deep",
+  "haiku",
+  "sonnet",
+  "opus",
+  "balanced,review=deep",
+  "implement=sonnet,review=opus",
+  "implement=opencode:opencode/deepseek-v4.1-flash-free",
+];
+
+/** Dropdown groups: the recommended set first, then every other suggestion once. */
+export function modelSuggestionGroups(): {
+  label: string;
+  options: { value: string; description: string }[];
+}[] {
+  const byValue = new Map(MODEL_SUGGESTIONS.map((s) => [s.value, s]));
+  const recommended = RECOMMENDED_MODELS.flatMap((v) => byValue.get(v) ?? []);
+  const rest = MODEL_SUGGESTIONS.filter((s) => !RECOMMENDED_MODELS.includes(s.value));
+  return [
+    { label: "Recommended", options: recommended },
+    { label: "All models", options: rest },
+  ];
+}
 
 /**
  * Form fields to the `options` request key. Undefined when the group is

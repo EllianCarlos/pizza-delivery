@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { buildOptions, emptyOptionFields, MODEL_SUGGESTIONS } from "./options";
+import {
+  buildOptions,
+  emptyOptionFields,
+  MODEL_SUGGESTIONS,
+  modelSuggestionGroups,
+  RECOMMENDED_MODELS,
+} from "./options";
 
 test("collapsed or empty groups send no options", () => {
   expect(buildOptions(emptyOptionFields)).toBeUndefined();
@@ -46,4 +52,23 @@ test("model suggestions cover Claude names, aliases, agent pins and per-stage en
   for (const v of ["haiku", "sonnet", "opus", "fast", "balanced", "deep"]) expect(values).toContain(v);
   expect(values.some((v) => /^agy:/.test(v))).toBe(true);
   expect(values.some((v) => /^implement=/.test(v))).toBe(true);
+});
+
+test("recommended models exist in the suggestions and lead the dropdown without duplicates", () => {
+  const values = MODEL_SUGGESTIONS.map((s) => s.value);
+  for (const v of RECOMMENDED_MODELS) expect(values).toContain(v);
+  const groups = modelSuggestionGroups();
+  expect(groups[0]!.label).toBe("Recommended");
+  expect(groups[0]!.options.map((o) => o.value)).toEqual([...RECOMMENDED_MODELS]);
+  const shown = groups.flatMap((g) => g.options.map((o) => o.value));
+  expect(shown.sort()).toEqual([...values].sort());
+});
+
+test("per-stage suggestions only name real stages and carry at most one default", () => {
+  const stages = ["triage", "disambiguate", "spec", "investigate", "act", "implement", "fix", "review", "memorize"];
+  for (const { value } of MODEL_SUGGESTIONS) {
+    const entries = value.split(",");
+    expect(entries.filter((e) => !e.includes("=")).length).toBeLessThanOrEqual(1);
+    for (const e of entries.filter((e) => e.includes("="))) expect(stages).toContain(e.split("=")[0]!);
+  }
 });
