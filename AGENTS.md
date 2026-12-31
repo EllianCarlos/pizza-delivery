@@ -75,7 +75,7 @@ This is the full-feature plan. Bug fix skips spec; investigate, report and actio
 - Types in `web/src/generated/` come from the core through `ts-rs`. Change the Rust type, run the core tests, commit the output.
 - Agents commit locally. The daemon pushes, opens the PR and merges, with a merge commit.
 - Trust settings live in the daemon's own files, never in the target repository.
-- The HTTP adapter binds `127.0.0.1`. Remote access is off by default and fails closed.
+- The HTTP adapter binds `127.0.0.1` and accepts only known hosts. Remote access is off by default and fails closed.
 - Claude is always started with `--model`.
 
 ## Forbidden
