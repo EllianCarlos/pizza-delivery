@@ -470,6 +470,21 @@ mod tests {
             detail.spend.cost_microusd.text(|n| n.to_string()),
             "at least 500000, 1 run unknown"
         );
+
+        timeline.push((
+            3,
+            event(
+                3,
+                EventPayload::AgentFinished {
+                    usage: Usage {
+                        cost_microusd: Some(250_000),
+                        ..Usage::default()
+                    },
+                },
+            ),
+        ));
+        let detail = job_detail(job("j1", JobState::Cancelled), &timeline, &[]);
+        assert_eq!(detail.spend.cost_microusd.text(|n| n.to_string()), "750000");
     }
 
     #[test]

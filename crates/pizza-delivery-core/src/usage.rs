@@ -206,13 +206,12 @@ pub fn runs(events: &[Event]) -> Vec<Run<'_>> {
             | EventPayload::JobFailed { .. }
             | EventPayload::JobParked { .. }
             | EventPayload::JobNeedsHuman { .. } => {
-                open.retain(|(job, _), i| {
-                    if *job != key.0 {
-                        return true;
+                // A cancelled agent can report its usage while it shuts down.
+                for ((job, _), i) in &open {
+                    if *job == key.0 {
+                        out[*i].ended = true;
                     }
-                    out[*i].ended = true;
-                    false
-                });
+                }
             }
             _ => {}
         }
