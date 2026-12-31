@@ -36,6 +36,8 @@ pub struct ClaimRequest {
     pub stage_id: String,
     pub event_ids: [String; 2],
     pub require_triage: bool,
+    /// Leave jobs that have never run waiting (low disk space).
+    pub started_only: bool,
     pub agent: String,
     pub caps: Caps,
 }

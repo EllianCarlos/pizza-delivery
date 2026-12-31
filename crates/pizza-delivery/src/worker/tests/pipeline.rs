@@ -223,6 +223,7 @@ fn an_expired_lease_is_ledgered_and_the_stage_is_reclaimed_as_attempt_two() -> R
         stage_id: "S0".into(),
         event_ids: ["EP0".into(), "EC0".into()],
         require_triage: false,
+        started_only: false,
         agent: "claude".into(),
         caps: Caps::default(),
     };
@@ -268,6 +269,7 @@ fn a_lease_that_expires_on_the_last_attempt_fails_the_job() -> Result<()> {
         stage_id: format!("S{tag}"),
         event_ids: [format!("P{tag}"), format!("C{tag}")],
         require_triage: false,
+        started_only: false,
         agent: "claude".into(),
         caps: Caps::default(),
     };
@@ -326,5 +328,24 @@ fn each_tool_use_is_ledgered_as_a_small_event_before_agent_finished() -> Result<
     let finished = kinds.iter().position(|k| *k == "agent-finished");
     let last_tool = kinds.iter().rposition(|k| *k == "tool-called");
     assert!(last_tool < finished);
+    Ok(())
+}
+
+#[test]
+fn a_full_disk_holds_new_jobs_and_lets_started_ones_continue() -> Result<()> {
+    let guard = SpaceGuard {
+        limits: pizza_delivery_core::SpaceLimits { warn: 0, stop: 10 },
+        free: |_| Ok(0),
+    };
+    let mut rig = Rig::new(vec![good(), good()])?;
+    plan_of(&rig, &["investigate", "implement"])?;
+    rig.config.space = Some(guard);
+    assert!(!rig.worker().tick()?, "a new job must wait");
+
+    rig.config.space = None;
+    assert!(rig.worker().tick()?);
+    rig.config.space = Some(guard);
+
+    assert!(rig.worker().tick()?, "a started job goes on");
     Ok(())
 }

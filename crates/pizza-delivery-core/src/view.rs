@@ -24,6 +24,10 @@ pub const BOARD_COLUMNS: [JobState; 7] = [
 #[ts(export)]
 pub struct JobsView {
     pub jobs: Vec<JobView>,
+    /// Problems of the daemon itself, such as a full disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<String>>")]
+    pub notices: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -37,6 +41,10 @@ pub struct BoardColumn {
 #[ts(export)]
 pub struct BoardView {
     pub columns: Vec<BoardColumn>,
+    /// Problems of the daemon itself, such as a full disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<String>>")]
+    pub notices: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -224,6 +232,7 @@ pub struct DismissedView {
 
 pub fn jobs_view(jobs: &[JobView], state: Option<JobState>) -> JobsView {
     JobsView {
+        notices: Vec::new(),
         jobs: jobs
             .iter()
             .filter(|j| state.map_or(true, |s| j.state == s))
@@ -234,6 +243,7 @@ pub fn jobs_view(jobs: &[JobView], state: Option<JobState>) -> JobsView {
 
 pub fn board_view(jobs: &[JobView]) -> BoardView {
     BoardView {
+        notices: Vec::new(),
         columns: BOARD_COLUMNS
             .iter()
             .map(|&state| BoardColumn {

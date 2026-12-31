@@ -32,6 +32,7 @@ fn request(tag: &str, holder: &str, now_ms: i64, caps: Caps) -> ClaimRequest {
         stage_id: format!("S-{tag}"),
         event_ids: [format!("EP-{tag}"), format!("EC-{tag}")],
         require_triage: false,
+        started_only: false,
         agent: "claude".into(),
         caps,
     }

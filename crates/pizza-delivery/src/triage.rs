@@ -14,6 +14,7 @@ use pizza_delivery_core::triage::{
     conclude_with, github_slugs, parse_choice, remote_slug, reply_text, resolve_repo,
     tiebreak_prompt, Candidate, Outcome, Project, Triage, TriageOptions,
 };
+use pizza_delivery_core::DataDir;
 use pizza_delivery_core::{Job, JobId, NewEvent, Store, StoreError};
 use sha2::{Digest, Sha256};
 
@@ -106,7 +107,7 @@ pub fn analyze(
 pub struct Triager<'a> {
     pub store: &'a Mutex<Box<dyn Store>>,
     pub env: &'a dyn Env,
-    pub data_dir: &'a Path,
+    pub data_dir: &'a DataDir,
     pub deps: Deps<'a>,
     pub agent: &'a str,
     pub budget_cap_tokens: u64,
@@ -629,7 +630,7 @@ mod tests {
             let triager = Triager {
                 store: &self.store,
                 env: &self.env,
-                data_dir: self.dir.path(),
+                data_dir: &self.dir.path().to_path_buf().into(),
                 deps: Deps {
                     index,
                     tie_breaker: &tie,

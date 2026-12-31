@@ -3,14 +3,19 @@ use std::path::PathBuf;
 use pizza_delivery_core::budget::{Defaults, DEFAULT_CAP_MICROUSD, DEFAULT_CAP_TOKENS};
 use pizza_delivery_core::gate::{GateThresholds, DEFAULT_AUTO_AT, DEFAULT_INBOX_BELOW};
 use pizza_delivery_core::routing::{ConfigError as RoutingError, RoutingConfig};
-use pizza_delivery_core::{Caps, DEFAULT_RETENTION_MS};
+use pizza_delivery_core::{Caps, DataDir, Location, SpaceLimits, DEFAULT_RETENTION_MS};
 use thiserror::Error;
 
 pub const DEFAULT_HTTP_PORT: u16 = 7878;
+const DEFAULT_DISK_WARN_MB: u64 = 5 * 1024;
+const DEFAULT_DISK_STOP_MB: u64 = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub data_dir: PathBuf,
+    /// Where each kind of data lives; by default all under `data_dir`.
+    pub locations: DataDir,
+    pub space_limits: SpaceLimits,
     pub socket_path: PathBuf,
     pub agent_command: PathBuf,
     pub trust_path: PathBuf,
@@ -188,12 +193,18 @@ impl Config {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map(|text| parse_env_file(&text))
             .unwrap_or_default();
-        Self::from_lookup(|key| {
+        let get = |key: &str| {
             std::env::var(key)
                 .ok()
                 .filter(|v| !v.is_empty())
                 .or_else(|| file.get(key).cloned().filter(|v| !v.is_empty()))
+        };
+        let mut config = Self::from_lookup(get)?;
+        crate::storage::apply_records(&mut config.locations, |location| {
+            get(location.env_key()).is_some()
         })
+        .map_err(|e| ConfigError::Invalid(format!("{e:#}")))?;
+        Ok(config)
     }
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
@@ -202,6 +213,32 @@ impl Config {
             .or_else(|| get("XDG_DATA_HOME").map(|d| PathBuf::from(d).join("pizza-delivery")))
             .or_else(|| get("HOME").map(|h| PathBuf::from(h).join(".local/share/pizza-delivery")))
             .ok_or(ConfigError::NoDataDir)?;
+        let mut locations = DataDir::new(data_dir.clone());
+        for location in Location::ALL {
+            if let Some(dir) = get(location.env_key()).map(PathBuf::from) {
+                if !dir.is_absolute() {
+                    return Err(ConfigError::Invalid(format!(
+                        "{} must be an absolute path",
+                        location.env_key()
+                    )));
+                }
+                locations.set(location, dir);
+            }
+        }
+        let megabytes = |key: &str, default: u64| match get(key) {
+            None => Ok(default << 20),
+            Some(v) => v
+                .trim()
+                .parse::<u64>()
+                .map(|mb| mb.saturating_mul(1 << 20))
+                .map_err(|_| {
+                    ConfigError::Invalid(format!("{key} must be a number of megabytes, got '{v}'"))
+                }),
+        };
+        let space_limits = SpaceLimits {
+            warn: megabytes("PIZZA_DELIVERY_DISK_WARN_MB", DEFAULT_DISK_WARN_MB)?,
+            stop: megabytes("PIZZA_DELIVERY_DISK_STOP_MB", DEFAULT_DISK_STOP_MB)?,
+        };
         let socket_path = get("PIZZA_DELIVERY_SOCKET")
             .map(PathBuf::from)
             .or_else(|| {
@@ -304,6 +341,8 @@ impl Config {
             routing: RoutingConfig::builtin(&agent_command.to_string_lossy()),
             routing_file,
             data_dir,
+            locations,
+            space_limits,
             socket_path,
             agent_command,
             trust_path,
@@ -399,7 +438,7 @@ impl Config {
     }
 
     pub fn db_path(&self) -> PathBuf {
-        self.data_dir.join("ledger.sqlite3")
+        self.locations.ledger_db()
     }
 }
 

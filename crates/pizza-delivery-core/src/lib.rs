@@ -31,6 +31,7 @@ pub mod schedule;
 pub mod ship;
 pub mod spec;
 pub mod stage;
+pub mod storage;
 pub mod store;
 pub mod suppress;
 pub mod triage;
@@ -63,6 +64,7 @@ pub use schedule::{pick, Candidate, Caps, Priority, Slot};
 pub use stage::{
     fix_rounds, fold_stages, next_claim, pipeline, pipeline_done, ClaimPlan, StageState, StageView,
 };
+pub use storage::{DataDir, Location, SpaceLimits};
 pub use store::{ClaimRequest, Claimed, ExpiredLease, NewEvent, NewJob, Store, StoreError};
 pub use suppress::{render_rules, Rule};
 pub use triage::TriageOptions;

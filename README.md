@@ -87,6 +87,22 @@ After the draft PR is opened, the daemon always waits (up to 20 minutes) for eve
 
 A job is capped by money, not tokens: `PIZZA_DELIVERY_BUDGET_CAP_USD` (default 10; `off` disables it) is checked against the cost agents report. The token cap still applies to stages whose agent reports no cost. A stage that overruns but finished its work is kept; the job parks only if stages remain.
 
+### Where data lives
+
+Everything sits under one data directory (`PIZZA_DELIVERY_DATA_DIR`, else `$XDG_DATA_HOME/pizza-delivery`, else `~/.local/share/pizza-delivery`). Each kind can live elsewhere, set by an absolute path:
+
+| Setting | Holds | Default |
+| --- | --- | --- |
+| `PIZZA_DELIVERY_LEDGER_DIR` | `ledger.sqlite3` | the data directory |
+| `PIZZA_DELIVERY_ARTIFACTS_DIR` | job artifacts | `jobs/` |
+| `PIZZA_DELIVERY_LOGS_DIR` | logs | `logs/` |
+| `PIZZA_DELIVERY_METRICS_DIR` | metrics | `metrics/` |
+| `PIZZA_DELIVERY_WORKTREES_DIR` | job worktrees | `worktrees/` |
+
+A new location must exist. To move existing data, stop the daemon and run, for example, `pizza-delivery move artifacts /mnt/big/pizza-artifacts` (the parent directory must exist, the destination must be empty). It copies, verifies every file (the ledger through SQLite's backup), repairs git worktree links, and only then removes the original. After an interruption, run the same command again. The new place is remembered in `<data dir>/locations.json`, so no setting is needed; a setting that disagrees with it is an error. A missing, unmounted or read-only location stops the daemon from starting, or from starting new jobs; data is never written to the default place instead.
+
+The daemon warns below `PIZZA_DELIVERY_DISK_WARN_MB` free (default 5120) and starts no new job below `PIZZA_DELIVERY_DISK_STOP_MB` (default 1024); `0` turns a limit off. Jobs already started continue. The warning shows in `pizza-delivery status`, the web UI and the daemon log.
+
 ## Submitting
 
 The `repo` of a submitted job is checked at submit time: an absolute path must be a git checkout, and a name is matched against known projects by name or path. An unknown name is rejected with the closest matches (`repository "ellians-master" was not found; did you mean ellians-masters?`).

@@ -18,6 +18,8 @@ pub enum ClientError {
     Unreachable(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("{0}")]
+    Storage(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,8 @@ fn stream(config: &Config, start: Start) -> Result<UnixStream, ClientError> {
     if start == Start::Never {
         return Err(unreachable());
     }
+    // The daemon would refuse to start; say why here, where it is visible.
+    crate::storage::check(&config.locations).map_err(|e| ClientError::Storage(format!("{e:#}")))?;
     spawn_daemon().map_err(|_| unreachable())?;
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {

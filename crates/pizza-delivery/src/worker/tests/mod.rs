@@ -230,7 +230,8 @@ impl Rig {
         })?;
         Ok(Self {
             config: WorkerConfig {
-                data_dir: dir.path().to_owned(),
+                data_dir: dir.path().to_owned().into(),
+                space: None,
                 holder: "w1".into(),
                 lease_ttl_ms: 1000,
                 heartbeat_ms: 100,

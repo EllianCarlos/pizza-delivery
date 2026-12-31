@@ -342,7 +342,10 @@ pub fn handle(request: Request, store: &mut dyn Store, env: &dyn Env) -> Respons
                 let all: Vec<JobId> = jobs.iter().map(|j| j.id.clone()).collect();
                 let mut views: Vec<JobView> = jobs.iter().map(|j| view(j, &all)).collect();
                 views.sort_by(|a, b| b.id.cmp(&a.id));
-                Response::Jobs { jobs: views }
+                Response::Jobs {
+                    jobs: views,
+                    notices: Vec::new(),
+                }
             }
             Err(e) => internal(e),
         },

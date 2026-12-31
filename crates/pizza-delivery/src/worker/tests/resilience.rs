@@ -87,6 +87,7 @@ fn a_crash_leaves_a_note_and_a_wip_commit_for_the_next_attempt() -> Result<()> {
         stage_id: "S0".into(),
         event_ids: ["EP0".into(), "EC0".into()],
         require_triage: false,
+        started_only: false,
         agent: "claude".into(),
         caps: Caps::default(),
     };
@@ -118,6 +119,7 @@ fn an_expired_lease_on_a_finished_stage_is_released_not_retried() -> Result<()> 
         stage_id: "S0".into(),
         event_ids: ["EP0".into(), "EC0".into()],
         require_triage: false,
+        started_only: false,
         agent: "claude".into(),
         caps: Caps::default(),
     };

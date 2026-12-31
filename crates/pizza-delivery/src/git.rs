@@ -917,8 +917,10 @@ mod wip_tests {
         run(&wt, &["commit", "-q", "-m", "add"])?;
         run(&wt, &["rm", "-q", "docs/spec.md"])?;
         run(&wt, &["commit", "-q", "-m", "rm"])?;
-        let got =
-            crate::http::removed_worktree_file(data.path(), "worktrees/repo/job/docs/spec.md");
+        let got = crate::http::removed_worktree_file(
+            &data.path().to_path_buf().into(),
+            "worktrees/repo/job/docs/spec.md",
+        );
         assert_eq!(got.as_deref(), Some("spec body"));
         Ok(())
     }

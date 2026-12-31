@@ -133,6 +133,9 @@ pub enum Response {
     },
     Jobs {
         jobs: Vec<JobView>,
+        /// Problems of the daemon itself, such as a full disk.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notices: Vec<String>,
     },
     Job {
         job: JobView,

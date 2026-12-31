@@ -32,6 +32,7 @@ fn claim(rig: &Rig, holder: &str, tag: &str) -> Result<Option<Claimed>> {
         stage_id: format!("S-{tag}"),
         event_ids: [format!("EP-{tag}"), format!("EC-{tag}")],
         require_triage: false,
+        started_only: false,
         agent: "claude".into(),
         caps: Caps::default(),
     };
@@ -226,6 +227,7 @@ fn two_daemons_racing_claim_stage_do_not_both_win() -> Result<()> {
             stage_id: format!("S-{holder}"),
             event_ids: [format!("EP-{holder}"), format!("EC-{holder}")],
             require_triage: false,
+            started_only: false,
             agent: "claude".into(),
             caps: Caps::default(),
         };

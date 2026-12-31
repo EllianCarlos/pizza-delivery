@@ -501,6 +501,13 @@ impl Store for SqliteStore {
             {
                 continue;
             }
+            if request.started_only
+                && !events
+                    .iter()
+                    .any(|e| matches!(e.payload, EventPayload::StageClaimed { .. }))
+            {
+                continue;
+            }
             if let Some(plan) = next_claim(&events, request.now_ms) {
                 plans.push((job, plan));
             }
@@ -688,6 +695,7 @@ mod tests {
             stage_id: format!("S-{tag}"),
             event_ids: [format!("EP-{tag}"), format!("EC-{tag}")],
             require_triage: false,
+            started_only: false,
             agent: "claude".into(),
             caps: pizza_delivery_core::Caps::default(),
         }

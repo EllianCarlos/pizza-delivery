@@ -24,11 +24,12 @@ use crate::push::{FanOut, Push, Subscriptions, Vapid, WebPushNotifier};
 use crate::remote::Gate;
 use crate::sandbox::{ensure_compatible, load_trust, SystemProbe};
 use crate::sqlite_store::SqliteStore;
+use crate::storage::{free_bytes, health, Health};
 use crate::triage::{
     analyze, AgentTieBreaker, ContextSource, ConventionsSource, Deps, EngramSource, LedgerSource,
     MnemonSource, SystemIndex, Triager,
 };
-use crate::worker::{McpSetup, MemorySetup, Worker, WorkerConfig};
+use crate::worker::{McpSetup, MemorySetup, SpaceGuard, Worker, WorkerConfig};
 use pizza_delivery_core::notify::{parse_muted, Dispatcher, Notifier};
 use pizza_delivery_core::routing::AdapterKind;
 
@@ -63,7 +64,8 @@ pub fn run(config: &Config) -> Result<()> {
         Bound::Listener(l) => l,
         Bound::AlreadyRunning => return Ok(()),
     };
-    std::fs::create_dir_all(&config.data_dir).context("create data directory")?;
+    let _data = crate::storage::lock_for_use(&config.data_dir)?;
+    crate::storage::check(&config.locations)?;
     let trust = load_trust(&config.trust_path)?;
     ensure_compatible(
         &trust,
@@ -205,7 +207,11 @@ fn command_available(command: &std::path::Path) -> bool {
 fn worker_config(config: &Config) -> Result<WorkerConfig> {
     Ok(WorkerConfig {
         trust: load_trust(&config.trust_path)?,
-        data_dir: config.data_dir.clone(),
+        data_dir: config.locations.clone(),
+        space: Some(SpaceGuard {
+            limits: config.space_limits,
+            free: crate::storage::free_bytes,
+        }),
         holder: format!("daemon-{}", std::process::id()),
         lease_ttl_ms: config.lease_ttl_ms,
         heartbeat_ms: u64::try_from(config.lease_ttl_ms / 3)
@@ -273,12 +279,25 @@ fn work_loop(
 
 fn triage_loop(store: &Mutex<Box<dyn Store>>, env: &dyn Env, config: &Config, stop: &AtomicBool) {
     let agent = CliAgent::new(AdapterKind::Claude, &config.agent_command);
+    let mut reported = Vec::new();
     while !stop.load(Ordering::SeqCst) {
+        // Triage starts a new job, so it waits out a full disk too.
+        let health = disk_health(config);
+        if health.notices != reported {
+            for notice in &health.notices {
+                eprintln!("storage: {notice}");
+            }
+            reported = health.notices;
+        }
+        if health.blocked {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
         let triaged = with_deps(store, config, &agent, |deps| {
             Triager {
                 store,
                 env,
-                data_dir: &config.data_dir,
+                data_dir: &config.locations,
                 deps,
                 agent: agent.name(),
                 budget_cap_tokens: config.budget_cap_tokens,
@@ -433,7 +452,7 @@ pub fn serve(
                 env: Arc::clone(&env),
                 stop: Arc::clone(&stop),
                 kill_grace,
-                data_dir: config.data_dir.clone(),
+                data_dir: config.locations.clone(),
                 push: Arc::clone(&push),
                 config: Arc::new(config.clone()),
                 gate: Arc::new(match &config.remote {
@@ -498,12 +517,24 @@ fn connection(
             repo,
             options,
         }) => triage_response(store, config, &prompt, repo.as_deref(), options),
-        Ok(request) => dispatch(request, store, env, stop, kill_grace),
+        Ok(request) => with_notices(dispatch(request, store, env, stop, kill_grace), config),
         Err(e) => failure(ErrorKind::Usage, format!("bad request: {e}")),
     };
     let mut out = &stream;
     writeln!(out, "{}", serde_json::to_string(&response)?)?;
     Ok(())
+}
+
+/// Adds what is wrong with the daemon itself to a job listing.
+pub fn with_notices(mut response: Response, config: &Config) -> Response {
+    if let Response::Jobs { notices, .. } = &mut response {
+        *notices = disk_health(config).notices;
+    }
+    response
+}
+
+fn disk_health(config: &Config) -> Health {
+    health(&config.locations, config.space_limits, free_bytes)
 }
 
 pub fn dispatch(

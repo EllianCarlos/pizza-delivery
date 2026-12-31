@@ -372,6 +372,11 @@ export function App() {
         content={
           <SpaceBetween size="m">
             {jobs.error && <Alert type="error">{jobs.error}</Alert>}
+            {jobs.data?.notices?.map((notice) => (
+              <Alert key={notice} type="warning" header="Storage">
+                {notice}
+              </Alert>
+            ))}
             {staleAt !== null && (
               <Alert type="warning" header="Offline">
                 Showing a read-only snapshot from {new Date(staleAt).toLocaleString()}.

@@ -19,6 +19,7 @@ mod routing_check;
 mod sandbox;
 mod server;
 mod sqlite_store;
+mod storage;
 mod triage;
 #[cfg(feature = "tui")]
 mod tui;
@@ -33,8 +34,8 @@ use pizza_delivery_core::triage::{render_triage, Template, TriageOptions};
 use pizza_delivery_core::{
     parse_when, render_artifacts, render_dismissed, render_events, render_inbox,
     render_inbox_entry, render_jobs, render_quota, render_replied, render_submitted,
-    render_timeline, ArtifactFilter, EventFilter, ExitCode, InboxFilter, OutputMode, Priority,
-    Request, Response,
+    render_timeline, ArtifactFilter, EventFilter, ExitCode, InboxFilter, Location, OutputMode,
+    Priority, Request, Response,
 };
 
 use client::{send, ClientError, Start};
@@ -286,6 +287,13 @@ enum Command {
     Daemon,
     /// Ask the running daemon to exit
     Stop,
+    /// Move one kind of data to another directory: copy, verify, then remove the original. Stop the daemon first; rerun to finish an interrupted move
+    Move {
+        #[arg(value_parser = parse_location, value_name = "ledger|artifacts|logs|metrics|worktrees")]
+        what: Location,
+        /// The new directory; its parent must exist
+        to: PathBuf,
+    },
     /// Write systemd user units (socket and service) for non-Nix Linux
     InstallService,
     /// Print shell completions to stdout
@@ -342,6 +350,11 @@ fn run_broker(
             exit(ExitCode::General)
         }
     }
+}
+
+fn parse_location(name: &str) -> Result<Location, String> {
+    Location::parse(name)
+        .ok_or_else(|| "expected ledger, artifacts, logs, metrics or worktrees".to_owned())
 }
 
 #[derive(Subcommand)]
@@ -465,7 +478,10 @@ fn present(reply: Result<Response, ClientError>, mode: OutputMode) -> ProcessExi
             print!("{}", render_submitted(&id, &short_id, mode));
             exit(ExitCode::Success)
         }
-        Ok(Response::Jobs { jobs }) => {
+        Ok(Response::Jobs { jobs, notices }) => {
+            for notice in notices {
+                eprintln!("warning: {notice}");
+            }
             print!("{}", render_jobs(&jobs, mode));
             exit(ExitCode::Success)
         }
@@ -712,6 +728,15 @@ fn run(cli: Cli) -> ProcessExitCode {
         },
         #[cfg(feature = "tui")]
         Some(Command::Tui) => run_tui(&config),
+        Some(Command::Move { what, to }) => {
+            match storage::move_data(&config.data_dir, what, &to, &mut std::io::stdout()) {
+                Ok(()) => exit(ExitCode::Success),
+                Err(e) => {
+                    eprintln!("error: {e:#}");
+                    exit(ExitCode::General)
+                }
+            }
+        }
         Some(Command::Stop) => present(
             send(&config, &Request::Stop, Start::Never),
             OutputMode::resolve(false, tty),

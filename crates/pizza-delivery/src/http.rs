@@ -1,6 +1,5 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,10 +9,10 @@ use pizza_delivery_core::filter::InboxFilter;
 use pizza_delivery_core::schedule::Priority;
 use pizza_delivery_core::triage::TriageOptions;
 use pizza_delivery_core::view::{
-    board_view, events_view, job_detail, job_full, jobs_view, quota_panel, DismissedView,
-    InboxView, RepliedView, SubmittedView,
+    board_view, events_view, job_detail, job_full, jobs_view, quota_panel, BoardView,
+    DismissedView, InboxView, JobsView, RepliedView, SubmittedView,
 };
-use pizza_delivery_core::{EventPayload, JobState, Request, Response, Store};
+use pizza_delivery_core::{DataDir, EventPayload, JobState, Request, Response, Store};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +25,7 @@ use crate::handler::{handle, Env};
 use crate::lock::acquire;
 use crate::push::{endpoint_allowed, Push, Subscription};
 use crate::remote::{self, Gate, Origin, Submit};
-use crate::server::{dispatch, triage_response};
+use crate::server::{dispatch, triage_response, with_notices};
 
 const MAX_BODY: usize = 1 << 20;
 const POLL: Duration = Duration::from_millis(100);
@@ -39,7 +38,7 @@ pub struct Api {
     pub env: Arc<dyn Env>,
     pub stop: Arc<AtomicBool>,
     pub kill_grace: Duration,
-    pub data_dir: PathBuf,
+    pub data_dir: DataDir,
     pub gate: Arc<Gate>,
     pub push: Arc<Push>,
     pub config: Arc<Config>,
@@ -491,11 +490,16 @@ fn route(api: &Api, req: &Req) -> Reply {
     let method = req.method.as_str();
     match (method, segments.as_slice()) {
         ("GET", ["api", "jobs"]) => jobs(api, req),
-        ("GET", ["api", "board"]) => match api.run(Request::Status { job: None }) {
-            Response::Jobs { jobs } => ok(&board_view(&jobs)),
-            Response::Error { error } => failed(error),
-            _ => bad(ErrorKind::Internal, "unexpected response"),
-        },
+        ("GET", ["api", "board"]) => {
+            match with_notices(api.run(Request::Status { job: None }), &api.config) {
+                Response::Jobs { jobs, notices } => ok(&BoardView {
+                    notices,
+                    ..board_view(&jobs)
+                }),
+                Response::Error { error } => failed(error),
+                _ => bad(ErrorKind::Internal, "unexpected response"),
+            }
+        }
         ("GET", ["api", "jobs", reference]) => detail(api, reference, false),
         ("GET", ["api", "jobs", reference, "detail"]) => detail(api, reference, true),
         ("GET", ["api", "jobs", reference, "artifacts", index]) => artifact(api, reference, index),
@@ -644,8 +648,11 @@ fn jobs(api: &Api, req: &Req) -> Reply {
             Err(_) => return bad(ErrorKind::Usage, format!("unknown state {raw}")),
         },
     };
-    match api.run(Request::Status { job: None }) {
-        Response::Jobs { jobs } => ok(&jobs_view(&jobs, state)),
+    match with_notices(api.run(Request::Status { job: None }), &api.config) {
+        Response::Jobs { jobs, notices } => ok(&JobsView {
+            notices,
+            ..jobs_view(&jobs, state)
+        }),
         Response::Error { error } => failed(error),
         _ => bad(ErrorKind::Internal, "unexpected response"),
     }
@@ -729,7 +736,7 @@ fn artifact(api: &Api, reference: &str, index: &str) -> Reply {
 /// The last committed content of a repo file recorded as an artifact under
 /// `worktrees/<repo>/<job>/...` that a later stage deleted (a job that
 /// removes spec docs removes its own specs too).
-pub(crate) fn removed_worktree_file(data_dir: &std::path::Path, path: &str) -> Option<String> {
+pub(crate) fn removed_worktree_file(data_dir: &DataDir, path: &str) -> Option<String> {
     let mut parts = path.splitn(4, '/');
     let (root, repo, job, rel) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
     if root != "worktrees" {

@@ -35,8 +35,9 @@ use pizza_delivery_core::triage::{
 };
 use pizza_delivery_core::{
     fix_rounds, fold_stages, is_cancelled, ledger_events, pipeline_done, render_interruption_note,
-    retry_history, stage_timeout, worktree_removable, Caps, ClaimRequest, Claimed, Interruption,
-    Job, JobId, JobState, NewEvent, RetryCause, Store, StoreError, Tier, WorktreeFacts,
+    retry_history, stage_timeout, worktree_removable, Caps, ClaimRequest, Claimed, DataDir,
+    Interruption, Job, JobId, JobState, NewEvent, RetryCause, SpaceLimits, Store, StoreError, Tier,
+    WorktreeFacts,
 };
 use sha2::{Digest, Sha256};
 
@@ -47,8 +48,16 @@ use crate::lock::acquire;
 use crate::process::{kill_group, start_ticks, terminate_group};
 use pizza_delivery_core::mcp::McpEvent;
 
+#[derive(Debug, Clone, Copy)]
+pub struct SpaceGuard {
+    pub limits: SpaceLimits,
+    pub free: crate::storage::FreeBytes,
+}
+
 pub struct WorkerConfig {
-    pub data_dir: PathBuf,
+    pub data_dir: DataDir,
+    /// Disk limits, checked before a new job starts.
+    pub space: Option<SpaceGuard>,
     pub holder: String,
     pub lease_ttl_ms: i64,
     pub heartbeat_ms: u64,
@@ -292,6 +301,9 @@ impl Worker<'_> {
             stage_id: self.env.new_ulid(),
             event_ids: [self.env.new_ulid(), self.env.new_ulid()],
             require_triage: self.config.require_triage,
+            started_only: self.config.space.is_some_and(|guard| {
+                crate::storage::health(&self.config.data_dir, guard.limits, guard.free).blocked
+            }),
             agent: self.planned_agent(),
             caps: self.config.caps,
         };

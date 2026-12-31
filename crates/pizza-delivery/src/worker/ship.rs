@@ -18,7 +18,10 @@ impl Worker<'_> {
         kind: &str,
         relative: &Path,
     ) -> Result<()> {
-        let bytes = std::fs::read(self.config.data_dir.join(relative))?;
+        // A file in a moved location is recorded as if it had not moved.
+        let data = &self.config.data_dir;
+        let relative = data.recorded(&data.root().join(relative));
+        let bytes = std::fs::read(data.join(&relative))?;
         self.append(
             job,
             stage_id,
