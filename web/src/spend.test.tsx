@@ -9,7 +9,7 @@ import { DetailPanel } from "./panels";
 const unknown = { known: null, unknown_runs: 1, estimated_runs: 0 };
 const partial = { known: 1_200_000, unknown_runs: 1, estimated_runs: 1 };
 
-function renderText(component: Parameters<typeof renderToStaticMarkup>[0]): string {
+function renderMarkup(component: Parameters<typeof renderToStaticMarkup>[0]): string {
   // Cloudscape's layout effects are only used when mounting in the browser.
   const log = console.error.bind(console);
   const spy = spyOn(console, "error").mockImplementation((message, ...args) => {
@@ -17,20 +17,29 @@ function renderText(component: Parameters<typeof renderToStaticMarkup>[0]): stri
     log(message, ...args);
   });
   try {
-    return renderToStaticMarkup(component).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+    return renderToStaticMarkup(component);
   } finally {
     spy.mockRestore();
   }
 }
 
+function visibleText(markup: string): string {
+  return markup.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function tableCells(markup: string): string[] {
+  return Array.from(markup.matchAll(/<td\b[^>]*>(.*?)<\/td>/gs), ([, cell]) => visibleText(cell ?? ""));
+}
+
 test("the Insights table shows unknown tokens and qualifies partial estimated cost", () => {
-  const text = renderText(<StageStatsTable stages={[{
+  const markup = renderMarkup(<StageStatsTable stages={[{
     stage: "implement", agent: "opencode", runs: 2, total_ms: 0, avg_ms: 0, max_ms: 0,
     tokens: unknown, cost_microusd: partial,
   }]} />);
 
-  expect(text).toContain(" unknown ");
-  expect(text).toContain(" at least $1.2000, 1 run unknown, 1 run estimated ");
+  const cells = tableCells(markup);
+  expect(cells).toContain("unknown");
+  expect(cells).toContain("at least $1.2000, 1 run unknown, 1 run estimated");
 });
 
 test("job detail qualifies estimated cost and marks missing stage usage", () => {
@@ -46,9 +55,10 @@ test("job detail qualifies estimated cost and marks missing stage usage", () => 
     spend: { tokens: unknown, cost_microusd: partial },
     events: [], feedback: [], pull_requests: [],
   };
-  const text = renderText(<DetailPanel detail={detail} api={createApi()} onChanged={() => {}} />);
+  const markup = renderMarkup(<DetailPanel detail={detail} api={createApi()} onChanged={() => {}} />);
 
-  expect(text).toContain("at least $1.2000, 1 run unknown, 1 run estimated");
-  expect(text).toContain(" 40 in / unknown out (estimated) ");
-  expect(text).toContain(" unknown ");
+  expect(visibleText(markup)).toContain("at least $1.2000, 1 run unknown, 1 run estimated");
+  const cells = tableCells(markup);
+  expect(cells).toContain("40 in / unknown out (estimated)");
+  expect(cells).toContain("unknown");
 });
