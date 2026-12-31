@@ -3,8 +3,8 @@ mod harness;
 use harness::{Harness, LedgerRow, TestResult};
 
 const BLOCKING: &str =
-    "## Decision\nreject\n\n## Findings\n- [blocking] null deref in parser\n  Evidence: parser.rs:1\n- [non-blocking] rename helper\n  Evidence: parser.rs:2\n\n## Criteria\nNone\n";
-const CLEAN: &str = "## Decision\napprove\n\n## Findings\nNone\n\n## Criteria\nNone\n";
+    "## Decision\nreject\n\n## Does what was asked\nyes\n\n## Code quality\ngood\n\n## Findings\n- [blocking] null deref in parser\n  Evidence: parser.rs:1\n- [non-blocking] rename helper\n  Evidence: parser.rs:2\n\n## Criteria\nNone\n";
+const CLEAN: &str = "## Decision\napprove\n\n## Does what was asked\nyes\n\n## Code quality\ngood\n\n## Findings\nNone\n\n## Criteria\nNone\n";
 const SPEC: &str =
     "## Problem\np\n\n## Solution\ns\n\n## Acceptance criteria\n- a\n\n## Seams\n- cli\n";
 const GOOD_TICKETS: &[(&str, &str)] = &[

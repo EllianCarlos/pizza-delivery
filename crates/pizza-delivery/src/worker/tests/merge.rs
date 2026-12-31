@@ -228,7 +228,20 @@ fn a_repair_cannot_approve_what_the_first_report_held_back() -> Result<()> {
 #[test]
 fn a_report_saying_the_change_should_not_be_merged_is_not_approval() -> Result<()> {
     let rig = run_with_reports(&[
-        "## Decision\napprove\n\n## Findings\n- [non-blocking] only spec files; this should not be merged\n  Evidence: diff\n\n## Criteria\nNone\n",
+        "## Decision\napprove\n\n## Does what was asked\nyes\n\n## Code quality\ngood\n\n## Findings\n- [non-blocking] only spec files; this should not be merged\n  Evidence: diff\n\n## Criteria\nNone\n",
+    ])?;
+
+    assert!(acquire(&rig.git.merges, "merges")?.is_empty());
+    assert!(fold_stages(&rig.timeline()?)
+        .iter()
+        .any(|s| s.name == "fix"));
+    Ok(())
+}
+
+#[test]
+fn a_clean_change_that_does_not_do_what_was_asked_is_not_merged() -> Result<()> {
+    let rig = run_with_reports(&[
+        "## Decision\napprove\n\n## Does what was asked\nno\nIt only adds spec files.\n\n## Code quality\ngood\n\n## Findings\nNone\n\n## Criteria\nNone\n",
     ])?;
 
     assert!(acquire(&rig.git.merges, "merges")?.is_empty());

@@ -30,7 +30,7 @@ printf '## Problem\np\n\n## Solution\ns\n\n## Acceptance criteria\n- a\n\n## Sea
 printf -- '---\nid: t1\nblocked_by: []\n---\nbody\n' > "docs/specs/$JOB/tickets/t1.md"
 ;;
 review)
-printf '## Decision\napprove\n\n## Findings\nNone\n\n## Criteria\nNone\n\n## Summary\nok\n' > "$STAGE_DIR/review.md"
+printf '## Decision\napprove\n\n## Does what was asked\nyes\n\n## Code quality\ngood\n\n## Findings\nNone\n\n## Criteria\nNone\n\n## Summary\nok\n' > "$STAGE_DIR/review.md"
 ;;
 esac
 "#;

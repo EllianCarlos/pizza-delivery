@@ -8,6 +8,14 @@ Write the rewritten report to {{artifact_dir}}/review.md with exactly these sect
 ## Decision
 approve or reject, the single word
 
+## Does what was asked
+yes or no, the single word on the first line, then the report's reason
+
+## Code quality
+good or poor, the single word on the first line, then the report's reason
+
+Take both answers from the report. If it gives no answer to one of them, leave that section out rather than guess.
+
 ## Findings
 - [blocking] or [non-blocking] followed by the finding
   Evidence: the evidence the report gives, or "none given"

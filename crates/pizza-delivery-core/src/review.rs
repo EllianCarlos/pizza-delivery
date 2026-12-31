@@ -9,6 +9,10 @@ pub const MAX_FIX_ROUNDS: u32 = 2;
 pub enum ReviewError {
     #[error("review report has no 'Decision' section saying approve or reject")]
     Decision,
+    #[error("review report has no 'Does what was asked' section starting with yes or no")]
+    Asked,
+    #[error("review report has no 'Code quality' section starting with good or poor")]
+    Quality,
     #[error("review report has no 'Findings' section")]
     MissingFindings,
     #[error("review report has an empty 'Findings' section; write None when there are none")]
@@ -28,6 +32,8 @@ pub struct Finding {
     pub blocking: bool,
     pub text: String,
 }
+
+const ASKED: &str = "does what was asked";
 
 /// Wordings that hold a change back wherever in a report they appear.
 const HOLDS: [&str; 9] = [
@@ -55,8 +61,20 @@ pub fn parse_report(text: &str) -> Result<Vec<Finding>, ReviewError> {
             _ => return Err(ReviewError::Decision),
         },
     };
+    let asked = section(&found, ASKED, "Does what was asked")?;
+    let (delivers, why_not) = answer(asked, ["yes", "no"]).ok_or(ReviewError::Asked)?;
+    let quality = section(&found, "code quality", "Code quality")?;
+    let (sound, why_poor) = answer(quality, ["good", "poor"]).ok_or(ReviewError::Quality)?;
     let body = section(&found, "findings", "Findings")?.ok_or(ReviewError::MissingFindings)?;
     let mut findings = strict_findings(body)?;
+    if !delivers {
+        findings.push(held(format!(
+            "the change does not do what was asked. {why_not}"
+        )));
+    }
+    if !sound {
+        findings.push(held(format!("the code is not good enough. {why_poor}")));
+    }
     let criteria = section(&found, "criteria", "Criteria")?.ok_or(ReviewError::Criteria)?;
     for unmet in unmet_criteria(criteria)? {
         findings.push(held(format!("acceptance criterion not met: {unmet}")));
@@ -103,15 +121,16 @@ pub fn parse_saved(text: &str) -> Result<Vec<Finding>, ReviewError> {
 
 /// The line by which a report, readable or not, holds the change back.
 pub fn hold_line(text: &str) -> Option<&str> {
-    let mut in_decision = false;
+    let mut section = String::new();
     text.lines().map(str::trim).find(|line| {
         if let Some(title) = line.strip_prefix("## ") {
-            in_decision = title.trim().eq_ignore_ascii_case("decision");
+            section = title.trim().to_lowercase();
             return false;
         }
         says_hold(line)
             || unlisted(line).to_lowercase().starts_with("[blocking]")
-            || (in_decision && line.to_lowercase().starts_with("reject"))
+            || (section == "decision" && first_word(line) == "reject")
+            || (section == ASKED && first_word(line) == "no")
     })
 }
 
@@ -123,9 +142,25 @@ pub fn carry_hold(first: &str, later: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "## Decision\nreject\n\n## Findings\n- [blocking] the first review of this stage held the change back: {line}\n  Evidence: review-first.md\n\n## Criteria\nNone\n\n## Later report\n\n{}",
+        "## Decision\nreject\n\n## Findings\n- [blocking] the first review of this stage held the change back: {line}\n  Evidence: review-first.md\n\n## Does what was asked\nyes\n\n## Code quality\ngood\n\n## Criteria\nNone\n\n## Later report\n\n{}",
         later.replace("## ", "### ")
     ))
+}
+
+fn first_word(line: &str) -> String {
+    line.split(|c: char| !c.is_alphanumeric())
+        .find(|word| !word.is_empty())
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+/// A section whose first line is one of two words, `[positive, negative]`,
+/// with any explanation on the lines after it.
+fn answer(body: Option<&str>, [positive, negative]: [&str; 2]) -> Option<(bool, String)> {
+    let mut lines = body?.lines().map(str::trim).filter(|l| !l.is_empty());
+    let said = lines.next()?.trim_matches(['*', '.']).to_lowercase();
+    let why = lines.collect::<Vec<_>>().join(" ");
+    (said == positive || said == negative).then(|| (said == positive, why))
 }
 
 fn section<'a>(
@@ -317,7 +352,7 @@ mod tests {
     }
 
     fn verdict(decision: &str, findings: &str, criteria: &str) -> String {
-        format!("## Decision\n{decision}\n\n## Findings\n{findings}\n\n## Criteria\n{criteria}\n")
+        format!("## Decision\n{decision}\n\n## Does what was asked\nyes\n\n## Code quality\ngood\n\n## Findings\n{findings}\n\n## Criteria\n{criteria}\n")
     }
 
     fn approved(report: &str) -> bool {
@@ -387,6 +422,27 @@ mod tests {
             assert!(!approved(&report), "{report:?}");
             assert!(parse_report(&report).is_ok(), "{report:?}");
         }
+    }
+
+    #[test]
+    fn what_was_asked_and_code_quality_are_answered_separately() {
+        let clean = verdict("approve", "None", "None");
+        for wrong in [
+            clean.replace("asked\nyes", "asked\nno\nOnly spec files were added."),
+            clean.replace("quality\ngood", "quality\npoor"),
+        ] {
+            assert!(parse_report(&wrong).is_ok(), "{wrong:?}");
+            assert!(!approved(&wrong), "{wrong:?}");
+        }
+        for unanswered in [
+            clean.replace("## Does what was asked\nyes\n", ""),
+            clean.replace("## Code quality\ngood\n", ""),
+            clean.replace("asked\nyes", "asked\nmostly"),
+        ] {
+            assert!(parse_report(&unanswered).is_err(), "{unanswered:?}");
+        }
+        assert!(hold_line("## Does what was asked\nNo, it adds spec files").is_some());
+        assert!(hold_line("## Code quality\nnothing to add").is_none());
     }
 
     #[test]
