@@ -44,8 +44,12 @@ fn until_the_merge_decision() -> Vec<&'static str> {
         "stage-succeeded",
     ];
     let implement = PLAIN_STAGE;
-    // The review stage also records the review report.
+    // The review stage also records its verdict and its report, and the first
+    // copy of each.
     let review: &[&str] = &[
+        "artifact-recorded",
+        "artifact-recorded",
+        "artifact-recorded",
         "artifact-recorded",
         "artifact-recorded",
         "handoff-written",

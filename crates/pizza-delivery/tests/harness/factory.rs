@@ -52,9 +52,7 @@ impl Scenario {
             self.implement,
             VALID_HANDOFF_AGENT.trim_start_matches("#!/bin/sh\n"),
         );
-        // One worker: with more, a worker that releases its lease late can delete
-        // the next claim of the same job (a daemon defect), and the job hangs.
-        let mut harness = Harness::with_agent(&script)?.with_env("PIZZA_DELIVERY_MAX_RUNNING", "1");
+        let mut harness = Harness::with_agent(&script)?;
         for (key, value) in self.env {
             harness = harness.with_env(key, value);
         }
