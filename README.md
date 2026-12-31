@@ -85,7 +85,7 @@ After the draft PR is opened, the daemon always waits (up to 20 minutes) for eve
 
 ### Budget cap
 
-A job is capped by money, not tokens: `PIZZA_DELIVERY_BUDGET_CAP_USD` (default 10; `off` disables it) is checked against the cost agents report. The token cap still applies to stages whose agent reports no cost. Usage is read only from Claude today; counting the other agents is planned. A stage that overruns but finished its work is kept; the job parks only if stages remain.
+A job is capped by money, not tokens: `PIZZA_DELIVERY_BUDGET_CAP_USD` (default 10; `off` disables it) is checked against the cost agents report. The token cap still applies to stages whose agent reports no cost. Usage is read from Claude, agy and opencode output; Hermes usage is unknown. The token cap counts fresh input, cache writes and output, never cache reads. `pizza-delivery backfill-usage` corrects past runs from their saved output. A stage that overruns but finished its work is kept; the job parks only if stages remain.
 
 ## Submitting
 

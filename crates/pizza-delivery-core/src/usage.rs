@@ -77,4 +77,11 @@ impl Usage {
             .zip(self.output_tokens)
             .map(|(i, o)| i.saturating_add(o))
     }
+
+    /// The tokens that count toward a token cap and its estimates: fresh input,
+    /// cache write and output, never cache reads.
+    pub fn uncached_tokens(&self) -> Option<u64> {
+        self.total_tokens()
+            .map(|t| t.saturating_sub(self.cache_read_tokens.unwrap_or(0)))
+    }
 }

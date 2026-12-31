@@ -663,6 +663,24 @@ mod tests {
         }
     }
 
+    struct Spent;
+
+    impl TieBreaker for Spent {
+        fn choose(&self, _prompt: &str, _top: &[Candidate]) -> Option<usize> {
+            None
+        }
+        fn take_run(&self) -> Option<TieRun> {
+            Some(TieRun {
+                prompt_sha256: "abc".to_owned(),
+                usage: Usage {
+                    input_tokens: Some(7),
+                    output_tokens: Some(3),
+                    ..Usage::default()
+                },
+            })
+        }
+    }
+
     struct Fixed(&'static str, &'static str);
 
     impl ContextSource for Fixed {
@@ -711,7 +729,10 @@ mod tests {
         }
 
         fn triage(&self, index: &FixedIndex, choice: Option<usize>) -> Result<bool> {
-            let tie = Choose(choice);
+            self.triage_with(index, &Choose(choice))
+        }
+
+        fn triage_with(&self, index: &FixedIndex, tie: &dyn TieBreaker) -> Result<bool> {
             let engram = Fixed("engram", "obs about the repo");
             let mnemon = Fixed("mnemon", "prefers small commits");
             let triager = Triager {
@@ -720,7 +741,7 @@ mod tests {
                 data_dir: self.dir.path(),
                 deps: Deps {
                     index,
-                    tie_breaker: &tie,
+                    tie_breaker: tie,
                     sources: vec![&engram, &mnemon],
                 },
                 agent: "claude",
@@ -747,6 +768,26 @@ mod tests {
                 .next()
                 .ok_or_else(|| anyhow!("no job"))
         }
+    }
+
+    #[test]
+    fn a_tie_break_run_is_appended_to_the_ledger_with_what_it_spent() -> Result<()> {
+        let rig = Rig::new("fix the crash", Some("/work/app"))?;
+
+        assert!(rig.triage_with(&FixedIndex(vec![]), &Spent)?);
+
+        let events = rig.events()?;
+        let at = events
+            .iter()
+            .position(|e| matches!(&e.payload, EventPayload::AgentInvoked { template, .. } if template == "triage"))
+            .ok_or_else(|| anyhow!("no triage invocation"))?;
+        let EventPayload::AgentFinished { usage } = &events[at + 1].payload else {
+            return Err(anyhow!("the invocation has no finish"));
+        };
+        assert_eq!(usage.total_tokens(), Some(10));
+        assert_eq!(usage.agent.as_deref(), Some("claude"));
+        assert_eq!(events[at + 1].stage_id, None);
+        Ok(())
     }
 
     #[test]

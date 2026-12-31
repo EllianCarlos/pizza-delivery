@@ -97,7 +97,11 @@ pub struct ShadowRow {
 pub struct ShadowRecord {
     pub decider: String,
     pub arm: String,
-    pub cost_microusd: u64,
+    /// The known costs added up; None when no run reported one.
+    pub cost_microusd: Option<u64>,
+    /// Runs whose cost is unknown, and so is not part of the sum.
+    #[serde(default)]
+    pub unknown_cost_runs: usize,
     pub rows: Vec<ShadowRow>,
     pub agreed: usize,
     pub compared: usize,
@@ -181,6 +185,7 @@ pub struct Ran {
     pub stage: String,
     pub model: String,
     pub cost_microusd: Option<u64>,
+    pub unknown_cost_runs: usize,
 }
 
 /// The model each stage last ran on, and its cost summed over attempts.
@@ -213,6 +218,8 @@ pub fn actual_runs(events: &[Event]) -> Vec<Ran> {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
         };
+        let unknown_cost_runs = earlier.as_ref().map_or(0, |r| r.unknown_cost_runs)
+            + usize::from(usage.cost_microusd.is_none());
         let model = usage
             .model
             .clone()
@@ -222,6 +229,7 @@ pub fn actual_runs(events: &[Event]) -> Vec<Ran> {
             stage,
             model,
             cost_microusd: cost,
+            unknown_cost_runs,
         });
     }
     out
@@ -260,7 +268,11 @@ pub fn compare(
     ShadowRecord {
         decider: decision.decider.clone(),
         arm: decision.arm.clone(),
-        cost_microusd: actual.iter().filter_map(|r| r.cost_microusd).sum(),
+        cost_microusd: actual
+            .iter()
+            .filter_map(|r| r.cost_microusd)
+            .reduce(|a, b| a + b),
+        unknown_cost_runs: actual.iter().map(|r| r.unknown_cost_runs).sum(),
         rows,
         agreed,
         compared,
@@ -306,6 +318,7 @@ mod tests {
             stage: stage.into(),
             model: model.into(),
             cost_microusd: Some(cost),
+            unknown_cost_runs: 0,
         };
         let actual = vec![
             ran("implement", "claude-sonnet-5-5", 2_000_000),
@@ -313,7 +326,7 @@ mod tests {
         ];
         let r = compare(&decision, &plan, &actual, "completed");
         assert_eq!((r.agreed, r.compared), (1, 2));
-        assert_eq!(r.cost_microusd, 2_900_000);
+        assert_eq!((r.cost_microusd, r.unknown_cost_runs), (Some(2_900_000), 0));
         assert_eq!(r.rows[1].cost_microusd, Some(900_000));
         assert!(r.rows[0].agrees);
         assert!(!r.rows[1].agrees);
@@ -393,8 +406,27 @@ mod tests {
             vec![Ran {
                 stage: "implement".into(),
                 model: "sonnet".into(),
-                cost_microusd: Some(500)
+                cost_microusd: Some(500),
+                unknown_cost_runs: 0,
             }]
         );
+    }
+
+    #[test]
+    fn runs_without_a_cost_are_counted_not_summed_as_zero() {
+        let decision = Decision {
+            decider: "d".to_owned(),
+            arm: "a".to_owned(),
+            why: String::new(),
+            picks: vec![],
+        };
+        let actual = vec![Ran {
+            stage: "implement".to_owned(),
+            model: "m".to_owned(),
+            cost_microusd: None,
+            unknown_cost_runs: 2,
+        }];
+        let r = compare(&decision, &[], &actual, "completed");
+        assert_eq!((r.cost_microusd, r.unknown_cost_runs), (None, 2));
     }
 }

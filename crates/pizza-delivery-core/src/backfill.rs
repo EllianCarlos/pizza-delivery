@@ -35,7 +35,7 @@ pub fn effective(events: &[Event]) -> Cow<'_, [Event]> {
                 if let Some(correct) = corrections.get(e.id.as_str()) {
                     *usage = (*correct).clone();
                     if let Some(stage) = stage {
-                        totals.insert(stage, correct.total_tokens());
+                        totals.insert(stage, correct.uncached_tokens());
                     }
                 }
             }
@@ -211,7 +211,7 @@ mod tests {
         ]
     }
 
-    const RAW: &str = r#"{"type":"result","modelUsage":{"m":{"inputTokens":4,"outputTokens":6}}}"#;
+    const RAW: &str = r#"{"type":"result","modelUsage":{"m":{"inputTokens":4,"cacheReadInputTokens":900,"outputTokens":6}}}"#;
 
     #[test]
     fn a_correction_is_a_new_event_every_reader_applies() {
@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(actual_total(&events), 10);
         assert_eq!(samples(&events)[0].tokens, 10);
         let usage = fold_stages(&events)[0].usage.clone().unwrap_or_default();
-        assert_eq!((usage.input_tokens, usage.wall_ms), (Some(4), Some(9)));
+        assert_eq!((usage.input_tokens, usage.wall_ms), (Some(904), Some(9)));
 
         let current = effective(&events);
         let again = match &current[3].payload {

@@ -328,3 +328,28 @@ fn each_tool_use_is_ledgered_as_a_small_event_before_agent_finished() -> Result<
     assert!(last_tool < finished);
     Ok(())
 }
+
+#[test]
+fn cache_reads_do_not_count_toward_the_token_cap() -> Result<()> {
+    let run = Script {
+        stdout: "{\"type\":\"result\",\"is_error\":false,\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":50000000,\"output_tokens\":5}}\n",
+        ..good()
+    };
+    let rig = Rig::new(vec![run])?;
+
+    rig.worker().tick()?;
+
+    let guard = acquire(&rig.store, "store")?;
+    let job = guard.list_jobs()?.remove(0);
+    let counted: Vec<u64> = guard
+        .read_timeline(&job.id)?
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            EventPayload::StageBudgetRecorded { actual_tokens, .. } => actual_tokens,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counted, vec![35]);
+    assert_eq!(job.state, JobState::Completed);
+    Ok(())
+}

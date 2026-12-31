@@ -395,10 +395,7 @@ impl Worker<'_> {
         usage.model = usage.model.or_else(|| candidate.model.clone());
         usage.agent = Some(candidate.agent.clone());
         usage.candidate_position = u32::try_from(position).ok();
-        let actual_tokens = usage
-            .input_tokens
-            .zip(usage.output_tokens)
-            .map(|(i, o)| i.saturating_add(o));
+        let actual_tokens = usage.uncached_tokens();
         for call in pizza_delivery_core::claude::tool_calls(&output.stdout) {
             self.append(
                 &job.id,
