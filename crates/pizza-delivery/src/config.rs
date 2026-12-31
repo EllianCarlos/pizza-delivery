@@ -68,6 +68,9 @@ pub struct RemoteConfig {
     pub issuer: String,
     pub certs_url: String,
     pub emails: Vec<String>,
+    /// The public host name the tunnel serves; unset accepts any name from a
+    /// verified remote request.
+    pub host: Option<String>,
     pub submits_enabled: bool,
     pub submit_limit_per_minute: u32,
     pub refresh_min_ms: u64,
@@ -119,7 +122,17 @@ fn remote_config(
     if emails.is_empty() {
         return Err(unsafe_config("the email allowlist is empty"));
     }
+    let host = get("PIZZA_DELIVERY_REMOTE_HOST");
+    if host
+        .as_deref()
+        .is_some_and(|h| h.contains(|c: char| c == ':' || c == '/' || c.is_whitespace()))
+    {
+        return Err(unsafe_config(
+            "PIZZA_DELIVERY_REMOTE_HOST must be a bare host name",
+        ));
+    }
     Ok(Some(RemoteConfig {
+        host,
         certs_url: get("PIZZA_DELIVERY_ACCESS_CERTS_URL")
             .unwrap_or_else(|| format!("{issuer}/cdn-cgi/access/certs")),
         audience,
@@ -629,6 +642,31 @@ mod tests {
         let mut pairs = vec![("HOME", "/h"), ("PIZZA_DELIVERY_REMOTE", "on")];
         pairs.extend_from_slice(extra);
         Config::from_lookup(lookup(&pairs))
+    }
+
+    #[test]
+    fn the_remote_host_is_a_bare_name() {
+        let base = [
+            ("PIZZA_DELIVERY_ACCESS_AUD", "aud1"),
+            ("PIZZA_DELIVERY_ACCESS_ISSUER", "https://team.example.com"),
+            ("PIZZA_DELIVERY_ACCESS_EMAILS", "me@example.com"),
+        ];
+        let with = |host| {
+            let mut pairs = base.to_vec();
+            pairs.push(("PIZZA_DELIVERY_REMOTE_HOST", host));
+            remote(&pairs)
+        };
+        let named = with("pizza.example.com").ok().and_then(|c| c.remote);
+        assert_eq!(
+            named.and_then(|r| r.host),
+            Some("pizza.example.com".to_owned())
+        );
+        for url in ["https://pizza.example.com", "pizza.example.com:443"] {
+            assert!(
+                matches!(with(url), Err(ConfigError::UnsafeRemote(_))),
+                "{url}"
+            );
+        }
     }
 
     #[test]
