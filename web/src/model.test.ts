@@ -127,6 +127,11 @@ const usage = (over: Partial<NonNullable<StageView["usage"]>> = {}): NonNullable
   wall_ms: 65_000,
   agent: "claude",
   candidate_position: 0,
+  fresh_input_tokens: 200,
+  cache_write_tokens: null,
+  cache_read_tokens: 1000,
+  reasoning_tokens: null,
+  quality: "reported",
   ...over,
 });
 
