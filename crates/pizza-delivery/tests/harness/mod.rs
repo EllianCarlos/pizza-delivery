@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod access;
+pub mod factory;
 
 use std::error::Error;
 use std::fs;
@@ -208,8 +209,10 @@ impl Harness {
         if let Some(routing) = &self.routing {
             command.env("PIZZA_DELIVERY_ROUTING", routing);
         }
+        // A test may put its own tools in `<root>/bin`; they win over the fakes.
         let path = format!(
-            "{}:{}",
+            "{}:{}:{}",
+            self.root.path().join("bin").display(),
             fake_gh_dir().display(),
             std::env::var("PATH").unwrap_or_default()
         );
