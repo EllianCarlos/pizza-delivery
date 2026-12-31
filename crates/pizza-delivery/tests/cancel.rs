@@ -175,6 +175,45 @@ esac
 }
 
 #[test]
+fn cancelling_during_push_preflight_leaves_the_remote_branch_untouched() -> TestResult {
+    let bin = tempfile::TempDir::new()?;
+    let at = bin.path().display();
+    let real_path = std::env::var("PATH")?;
+    let git = format!(
+        r#"#!/bin/sh
+case "$3 $4" in
+"log --name-only")
+  touch {at}/checking
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -e {at}/release ] && break
+    sleep 0.5
+  done;;
+"push --set-upstream")
+  touch {at}/pushed;;
+esac
+PATH='{real_path}' exec git "$@"
+"#
+    );
+    fs::write(bin.path().join("git"), git)?;
+    fs::set_permissions(bin.path().join("git"), fs::Permissions::from_mode(0o755))?;
+    let agent = VALID_HANDOFF_AGENT.replacen("#!/bin/sh\n", "#!/bin/sh\necho work > work.txt\n", 1);
+    let h = Harness::with_agent(&agent)?.with_env("PATH", &gh_with_pending_checks(bin.path())?);
+    let id = h.submit_in_repo("change something")?;
+    wait_until("push preflight to start", 30, || {
+        Ok(bin.path().join("checking").exists())
+    })?;
+
+    cancel(&h, &id)?;
+    fs::write(bin.path().join("release"), "")?;
+
+    wait_until("the lease to go", 5, || Ok(leases(&h)? == 0))?;
+    assert!(!bin.path().join("pushed").exists());
+    assert!(!bin.path().join("gh.log").exists());
+    assert_eq!(h.wait_for_end(&id)?["state"], "cancelled");
+    Ok(())
+}
+
+#[test]
 fn a_queued_job_is_cancelled_over_http_and_stays_so_across_a_restart() -> TestResult {
     let h = Harness::with_agent("#!/bin/sh\nsleep 120\n")?
         .with_env("PIZZA_DELIVERY_MAX_RUNNING", "1")

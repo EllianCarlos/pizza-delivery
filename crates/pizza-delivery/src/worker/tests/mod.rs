@@ -12,6 +12,7 @@ use super::*;
 use pizza_delivery_core::routing::AdapterKind;
 
 use crate::agent::{Agent, AgentOutput};
+use crate::git::ShipLaunch;
 use crate::sqlite_store::SqliteStore;
 
 const HANDOFF: &str = "---\njob: J1\nstage: implement\n---\n\n## Goal\ng\n\n## What was done\nd\n\n## Decisions made\nd\n\n## Assumptions\na\n\n## Open questions\nq\n\n## Files touched\nf\n\n## Instructions for the next stage\ni\n";
@@ -106,10 +107,10 @@ impl Git for FakeGit {
             None => MergeReadiness::Ready,
         })
     }
-    fn ready_pr(&self, _worktree: &Path, _pr_url: &str) -> Result<()> {
+    fn ready_pr(&self, _worktree: &Path, _pr_url: &str, _launch: &ShipLaunch<'_>) -> Result<()> {
         self.reached("ready_pr")
     }
-    fn merge_pr(&self, _worktree: &Path, pr_url: &str) -> Result<()> {
+    fn merge_pr(&self, _worktree: &Path, pr_url: &str, _launch: &ShipLaunch<'_>) -> Result<()> {
         self.reached("merge_pr")?;
         if self.merge_fails.load(Ordering::SeqCst) {
             return Err(anyhow!("merge rejected"));
@@ -121,7 +122,13 @@ impl Git for FakeGit {
         self.reached("changed_files")?;
         Ok(acquire(&self.files, "files")?.clone())
     }
-    fn push(&self, _worktree: &Path, remote: &str, branch: &str) -> Result<String> {
+    fn push(
+        &self,
+        _worktree: &Path,
+        remote: &str,
+        branch: &str,
+        _launch: &ShipLaunch<'_>,
+    ) -> Result<String> {
         self.reached("push")?;
         if self.push_fails.load(Ordering::SeqCst) {
             return Err(anyhow!("remote rejected"));
@@ -135,6 +142,7 @@ impl Git for FakeGit {
         title: &str,
         body: &str,
         labels: &[&str],
+        _launch: &ShipLaunch<'_>,
     ) -> Result<String> {
         self.reached("open_draft_pr")?;
         acquire(&self.prs, "prs")?.push((

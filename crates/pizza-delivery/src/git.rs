@@ -2,11 +2,15 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 use crate::lock::acquire;
 use anyhow::{anyhow, Context, Result};
+
+/// Launches a shipping effect only while its job still owns the claim and is
+/// active. The daemon serializes the launch with cancellation.
+pub type ShipLaunch<'a> = dyn Fn(&mut Command) -> Result<Child> + 'a;
 
 pub trait Git: Send + Sync {
     fn ensure_worktree(
@@ -39,7 +43,13 @@ pub trait Git: Send + Sync {
     fn changed_files(&self, _repo: &Path, _worktree: &Path) -> Result<Vec<String>> {
         Err(anyhow!("changed_files is not supported"))
     }
-    fn push(&self, _worktree: &Path, _remote: &str, _branch: &str) -> Result<String> {
+    fn push(
+        &self,
+        _worktree: &Path,
+        _remote: &str,
+        _branch: &str,
+        _launch: &ShipLaunch<'_>,
+    ) -> Result<String> {
         Err(anyhow!("push is not supported"))
     }
     fn open_draft_pr(
@@ -48,6 +58,7 @@ pub trait Git: Send + Sync {
         _title: &str,
         _body: &str,
         _labels: &[&str],
+        _launch: &ShipLaunch<'_>,
     ) -> Result<String> {
         Err(anyhow!("open_draft_pr is not supported"))
     }
@@ -69,10 +80,10 @@ pub trait Git: Send + Sync {
     /// Marks the pull request ready for review and merges it with a merge
     /// commit.
     /// Takes the PR out of draft.
-    fn ready_pr(&self, _worktree: &Path, _pr_url: &str) -> Result<()> {
+    fn ready_pr(&self, _worktree: &Path, _pr_url: &str, _launch: &ShipLaunch<'_>) -> Result<()> {
         Ok(())
     }
-    fn merge_pr(&self, _worktree: &Path, _pr_url: &str) -> Result<()> {
+    fn merge_pr(&self, _worktree: &Path, _pr_url: &str, _launch: &ShipLaunch<'_>) -> Result<()> {
         Err(anyhow!("merge_pr is not supported"))
     }
 }
@@ -190,13 +201,17 @@ const NO_CHECKS_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub struct SystemGit;
 
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(dir).args(args);
+    command
+}
+
 fn run(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .context("run git")?;
+    git_output(args, git_command(dir, args).output().context("run git")?)
+}
+
+fn git_output(args: &[&str], out: Output) -> Result<String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
@@ -360,7 +375,13 @@ impl Git for SystemGit {
             .collect())
     }
 
-    fn push(&self, worktree: &Path, remote: &str, branch: &str) -> Result<String> {
+    fn push(
+        &self,
+        worktree: &Path,
+        remote: &str,
+        branch: &str,
+        launch: &ShipLaunch<'_>,
+    ) -> Result<String> {
         // Only commits the remote lacks: state already on a PR branch must
         // not block later jobs from pushing their own work.
         let pending = run(
@@ -382,7 +403,9 @@ impl Git for SystemGit {
                 state.join(", ")
             ));
         }
-        run(worktree, &["push", "--set-upstream", remote, branch])?;
+        let args = ["push", "--set-upstream", remote, branch];
+        let output = launch_effect(git_command(worktree, &args), launch)?;
+        git_output(&args, output)?;
         Ok(format!("{remote}/{branch}"))
     }
 
@@ -392,6 +415,7 @@ impl Git for SystemGit {
         title: &str,
         body: &str,
         labels: &[&str],
+        launch: &ShipLaunch<'_>,
     ) -> Result<String> {
         let mut args = vec!["pr", "create", "--draft", "--title", title, "--body", body];
         // A job on an existing PR pushes its own local branch to the PR's
@@ -401,10 +425,13 @@ impl Git for SystemGit {
             args.extend(["--head", head]);
         }
         for label in labels {
-            let _ = gh(worktree, &["label", "create", label, "--force"]);
+            let label_args = ["label", "create", label, "--force"];
+            let output = launch_effect(gh_command(worktree, &label_args), launch)?;
+            let _ = gh_output(&label_args, output);
             args.extend(["--label", label]);
         }
-        let out = match gh(worktree, &args) {
+        let output = launch_effect(gh_command(worktree, &args), launch)?;
+        let out = match gh_output(&args, output) {
             Ok(out) => out,
             // A repeated ship (a retried stage, a restarted daemon) finds the
             // PR it opened before; reuse it instead of failing the job.
@@ -532,13 +559,15 @@ impl Git for SystemGit {
         })
     }
 
-    fn ready_pr(&self, worktree: &Path, pr_url: &str) -> Result<()> {
-        gh(worktree, &["pr", "ready", pr_url])?;
+    fn ready_pr(&self, worktree: &Path, pr_url: &str, launch: &ShipLaunch<'_>) -> Result<()> {
+        let args = ["pr", "ready", pr_url];
+        gh_output(&args, launch_effect(gh_command(worktree, &args), launch)?)?;
         Ok(())
     }
 
-    fn merge_pr(&self, worktree: &Path, pr_url: &str) -> Result<()> {
-        gh(worktree, &["pr", "merge", pr_url, "--merge"])?;
+    fn merge_pr(&self, worktree: &Path, pr_url: &str, launch: &ShipLaunch<'_>) -> Result<()> {
+        let args = ["pr", "merge", pr_url, "--merge"];
+        gh_output(&args, launch_effect(gh_command(worktree, &args), launch)?)?;
         Ok(())
     }
 }
@@ -579,13 +608,22 @@ fn existing_pr_url(error: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn gh_command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("gh");
+    command.current_dir(dir).args(args);
+    command
+}
+
 fn gh(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("gh")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .context("run gh")?;
-    gh_output(args, out)
+    gh_output(args, gh_command(dir, args).output().context("run gh")?)
+}
+
+fn launch_effect(mut command: Command, launch: &ShipLaunch<'_>) -> Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(launch(&mut command)?.wait_with_output()?)
 }
 
 fn gh_cancellable(
@@ -593,9 +631,7 @@ fn gh_cancellable(
     args: &[&str],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<String>> {
-    let mut command = Command::new("gh");
-    command.current_dir(dir).args(args);
-    let mut child = command
+    let mut child = gh_command(dir, args)
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -721,8 +757,14 @@ impl<G: Git> Git for LockedGit<G> {
         })
     }
 
-    fn push(&self, worktree: &Path, remote: &str, branch: &str) -> Result<String> {
-        self.inner.push(worktree, remote, branch)
+    fn push(
+        &self,
+        worktree: &Path,
+        remote: &str,
+        branch: &str,
+        launch: &ShipLaunch<'_>,
+    ) -> Result<String> {
+        self.inner.push(worktree, remote, branch, launch)
     }
 
     fn open_draft_pr(
@@ -731,8 +773,10 @@ impl<G: Git> Git for LockedGit<G> {
         title: &str,
         body: &str,
         labels: &[&str],
+        launch: &ShipLaunch<'_>,
     ) -> Result<String> {
-        self.inner.open_draft_pr(worktree, title, body, labels)
+        self.inner
+            .open_draft_pr(worktree, title, body, labels, launch)
     }
 
     fn merge_readiness(
@@ -744,12 +788,12 @@ impl<G: Git> Git for LockedGit<G> {
         self.inner.merge_readiness(worktree, pr_url, cancelled)
     }
 
-    fn ready_pr(&self, worktree: &Path, pr_url: &str) -> Result<()> {
-        self.inner.ready_pr(worktree, pr_url)
+    fn ready_pr(&self, worktree: &Path, pr_url: &str, launch: &ShipLaunch<'_>) -> Result<()> {
+        self.inner.ready_pr(worktree, pr_url, launch)
     }
 
-    fn merge_pr(&self, worktree: &Path, pr_url: &str) -> Result<()> {
-        self.inner.merge_pr(worktree, pr_url)
+    fn merge_pr(&self, worktree: &Path, pr_url: &str, launch: &ShipLaunch<'_>) -> Result<()> {
+        self.inner.merge_pr(worktree, pr_url, launch)
     }
 }
 
@@ -986,13 +1030,14 @@ mod wip_tests {
         std::fs::write(d.join(".opencode/x"), "x")?;
         run(d, &["add", "-f", "."])?;
         run(d, &["commit", "-q", "-m", "state"])?;
-        assert!(SystemGit.push(d, "origin", "main").is_err());
+        let launch = |command: &mut Command| Ok(command.spawn()?);
+        assert!(SystemGit.push(d, "origin", "main", &launch).is_err());
         // Once the remote has it (an earlier mistake), new work still ships.
         run(d, &["push", "-q", "origin", "main"])?;
         std::fs::write(d.join("c.txt"), "c")?;
         run(d, &["add", "c.txt"])?;
         run(d, &["commit", "-q", "-m", "work"])?;
-        assert_eq!(SystemGit.push(d, "origin", "main")?, "origin/main");
+        assert_eq!(SystemGit.push(d, "origin", "main", &launch)?, "origin/main");
         Ok(())
     }
 

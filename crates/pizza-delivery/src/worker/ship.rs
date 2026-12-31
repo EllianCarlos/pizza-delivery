@@ -1,6 +1,26 @@
+use std::process::{Child, Command};
+
 use super::*;
 
 impl Worker<'_> {
+    fn launch_ship_effect(&self, job: &JobId, command: &mut Command) -> Result<Child> {
+        // The same store lock serializes the cancel record and the command launch.
+        // Waiting for its outcome outside the lock lets the owner cancel while it runs.
+        let store = acquire(self.store, "store")?;
+        if is_cancelled(&store.read_timeline(job)?) {
+            return Err(anyhow!("job cancelled"));
+        }
+        if let Some(claim) = self.claim {
+            if !store
+                .lease_of_job(job)?
+                .is_some_and(|lease| lease.holder == claim.token)
+            {
+                return Err(anyhow!("the shipping claim is gone"));
+            }
+        }
+        Ok(command.spawn()?)
+    }
+
     pub(super) fn record_artifact(
         &self,
         job: &JobId,
@@ -135,11 +155,16 @@ impl Worker<'_> {
         if self.cancelled(job) {
             return Err(CANCELLED.to_owned());
         }
-        self.git.ready_pr(worktree, url).map_err(merge_failed)?;
+        let launch = |command: &mut Command| self.launch_ship_effect(job, command);
+        self.git
+            .ready_pr(worktree, url, &launch)
+            .map_err(merge_failed)?;
         if self.cancelled(job) {
             return Err(CANCELLED.to_owned());
         }
-        self.git.merge_pr(worktree, url).map_err(merge_failed)
+        self.git
+            .merge_pr(worktree, url, &launch)
+            .map_err(merge_failed)
     }
 
     /// A red CI gets one automatic fix round, unless the same checks already
@@ -364,18 +389,19 @@ impl Worker<'_> {
                 },
             )
         };
-        if self.cancelled(job) {
+        if self.cancellation_requested(job)? {
             return Ok(Ok(Delivery::Cancelled));
         }
-        let pushed = match self.git.push(&worktree, &remote, &branch) {
+        let launch = |command: &mut Command| self.launch_ship_effect(job, command);
+        let pushed = match self.git.push(&worktree, &remote, &branch, &launch) {
             Ok(pushed) => pushed,
             Err(e) => {
                 audit(None, None)?;
                 return Ok(Err(format!("ship: push failed: {e:#}")));
             }
         };
-        if self.cancelled(job) {
-            audit(Some(pushed), None)?;
+        audit(Some(pushed.clone()), None)?;
+        if self.cancellation_requested(job)? {
             return Ok(Ok(Delivery::Cancelled));
         }
         let body = render_pr_body(job.as_str(), &found.prompt, &self.handoffs(events), &policy);
@@ -386,15 +412,19 @@ impl Worker<'_> {
         }
         std::fs::write(&path, &body)?;
         self.record_file(job, None, "pr-body", &relative)?;
+        if self.cancellation_requested(job)? {
+            return Ok(Ok(Delivery::Cancelled));
+        }
         match self.git.open_draft_pr(
             &worktree,
             &pr_title(job.as_str(), &found.prompt),
             &body,
             &policy.labels(),
+            &launch,
         ) {
             Ok(url) => {
                 audit(Some(pushed), Some(url.clone()))?;
-                if self.cancelled(job) {
+                if self.cancellation_requested(job)? {
                     self.append(
                         job,
                         None,
@@ -432,7 +462,7 @@ impl Worker<'_> {
                     },
                 )?;
                 // A merge that beat the cancel is recorded above as merged.
-                if self.cancelled(job) {
+                if self.cancellation_requested(job)? {
                     return Ok(Ok(Delivery::Cancelled));
                 }
                 Ok(Ok(match failing {
@@ -440,10 +470,7 @@ impl Worker<'_> {
                     None => Delivery::Done,
                 }))
             }
-            Err(e) => {
-                audit(Some(pushed), None)?;
-                Ok(Err(format!("ship: opening the pull request failed: {e:#}")))
-            }
+            Err(e) => Ok(Err(format!("ship: opening the pull request failed: {e:#}"))),
         }
     }
 }

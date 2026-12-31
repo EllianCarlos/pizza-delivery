@@ -311,9 +311,13 @@ impl Worker<'_> {
             .find(|j| &j.id == id))
     }
 
+    fn cancellation_requested(&self, job: &JobId) -> Result<bool> {
+        Ok(is_cancelled(&self.with_store(|s| s.read_timeline(job))?))
+    }
+
     fn cancelled(&self, job: &JobId) -> bool {
-        self.with_store(|s| s.read_timeline(job))
-            .is_ok_and(|events| is_cancelled(&events))
+        // A worker that cannot establish that work is authorized must stop.
+        self.cancellation_requested(job).unwrap_or(true)
     }
 
     fn planned_agent(&self) -> String {
@@ -589,11 +593,11 @@ impl Worker<'_> {
                 let recorded = self.try_append(job, stage, EventPayload::StageSucceeded {})?;
                 let events = self.with_store(|s| s.read_timeline(job))?;
                 if recorded && pipeline_done(&events) {
-                    let delivery = self.deliver(job, &events)?;
-                    if self.cancelled(job) {
+                    let delivery = self.deliver(job, &events);
+                    if self.cancellation_requested(job)? {
                         return self.end_cancelled(job, stage, release);
                     }
-                    match delivery {
+                    match delivery? {
                         Ok(ship::Delivery::Cancelled) => {}
                         Ok(ship::Delivery::Done) => {
                             self.append(job, None, EventPayload::JobCompleted {})?;
