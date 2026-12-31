@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use pizza_delivery_core::agents::CommandRequest;
 use pizza_delivery_core::routing::{AdapterKind, RoutingConfig};
 
 use pizza_delivery_core::sandbox::{sandbox_for, CommandSpec, SandboxProfile};
@@ -37,44 +38,6 @@ pub trait Agent: Send + Sync {
     fn run(&self, invocation: &Invocation, on_spawn: &mut dyn FnMut(u32)) -> Result<AgentOutput>;
 }
 
-pub fn argv(kind: AdapterKind, prompt: &str, model: Option<&str>) -> Vec<String> {
-    let model_flag = |flag: &str| {
-        model
-            .map(|m| vec![flag.to_owned(), m.to_owned()])
-            .unwrap_or_default()
-    };
-    let strings = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-    match kind {
-        AdapterKind::Claude => [
-            strings(&["-p", prompt, "--output-format", "stream-json", "--verbose"]),
-            model_flag("--model"),
-        ]
-        .concat(),
-        AdapterKind::Opencode => [
-            strings(&["run", "--format", "json"]),
-            model_flag("-m"),
-            strings(&[prompt]),
-        ]
-        .concat(),
-        AdapterKind::Hermes => [
-            strings(&["chat", "-q", prompt, "-Q", "--format", "stream-json"]),
-            model_flag("--model"),
-        ]
-        .concat(),
-        AdapterKind::Agy => [
-            strings(&[
-                "-p",
-                prompt,
-                "--output-format",
-                "json",
-                "--dangerously-skip-permissions",
-            ]),
-            model_flag("--model"),
-        ]
-        .concat(),
-    }
-}
-
 pub struct CliAgent {
     kind: AdapterKind,
     command: PathBuf,
@@ -89,12 +52,7 @@ impl CliAgent {
     }
 
     pub fn name(&self) -> &'static str {
-        match self.kind {
-            AdapterKind::Claude => "claude",
-            AdapterKind::Opencode => "opencode",
-            AdapterKind::Hermes => "hermes",
-            AdapterKind::Agy => "agy",
-        }
+        self.kind.definition().name
     }
 }
 
@@ -108,29 +66,17 @@ fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String
 
 impl Agent for CliAgent {
     fn run(&self, inv: &Invocation, on_spawn: &mut dyn FnMut(u32)) -> Result<AgentOutput> {
+        let mcp_config = inv.mcp_config.as_ref().map(|p| p.to_string_lossy());
         let launch = sandbox_for(inv.sandbox.kind).wrap(
             &inv.sandbox,
             &CommandSpec {
                 program: self.command.to_string_lossy().into_owned(),
-                args: [
-                    argv(self.kind, &inv.prompt, inv.model.as_deref()),
-                    match (self.kind, &inv.max_cost_usd) {
-                        (AdapterKind::Claude, Some(usd)) => {
-                            vec!["--max-budget-usd".to_owned(), usd.clone()]
-                        }
-                        _ => Vec::new(),
-                    },
-                    match (self.kind, &inv.mcp_config) {
-                        (AdapterKind::Claude, Some(path)) => {
-                            vec![
-                                "--mcp-config".to_owned(),
-                                path.to_string_lossy().into_owned(),
-                            ]
-                        }
-                        _ => Vec::new(),
-                    },
-                ]
-                .concat(),
+                args: self.kind.definition().args(&CommandRequest {
+                    prompt: &inv.prompt,
+                    model: inv.model.as_deref(),
+                    max_cost_usd: inv.max_cost_usd.as_deref(),
+                    mcp_config: mcp_config.as_deref(),
+                }),
                 env: vec![
                     (
                         "PIZZA_DELIVERY_HANDOFF".to_owned(),
@@ -235,10 +181,19 @@ impl Fleet {
 mod tests {
     use super::*;
 
+    fn argv(kind: AdapterKind, model: Option<&str>) -> Vec<String> {
+        kind.definition().args(&CommandRequest {
+            prompt: "hi",
+            model,
+            max_cost_usd: None,
+            mcp_config: None,
+        })
+    }
+
     #[test]
     fn each_cli_gets_its_own_flags_and_the_model_when_one_is_chosen() {
         assert_eq!(
-            argv(AdapterKind::Claude, "hi", Some("opus")),
+            argv(AdapterKind::Claude, Some("opus")),
             [
                 "-p",
                 "hi",
@@ -250,15 +205,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            argv(AdapterKind::Opencode, "hi", Some("a/b")),
+            argv(AdapterKind::Opencode, Some("a/b")),
             ["run", "--format", "json", "-m", "a/b", "hi"]
         );
         assert_eq!(
-            argv(AdapterKind::Hermes, "hi", None),
+            argv(AdapterKind::Hermes, None),
             ["chat", "-q", "hi", "-Q", "--format", "stream-json"]
         );
         assert_eq!(
-            argv(AdapterKind::Agy, "hi", None),
+            argv(AdapterKind::Agy, None),
             [
                 "-p",
                 "hi",
@@ -267,5 +222,26 @@ mod tests {
                 "--dangerously-skip-permissions"
             ]
         );
+    }
+
+    #[test]
+    fn only_claude_takes_the_spend_cap_and_mcp_config_flags() {
+        for &kind in AdapterKind::ALL {
+            let args = kind.definition().args(&CommandRequest {
+                prompt: "hi",
+                model: None,
+                max_cost_usd: Some("1.50"),
+                mcp_config: Some("/m.json"),
+            });
+            let tail = ["--max-budget-usd", "1.50", "--mcp-config", "/m.json"];
+            assert_eq!(
+                args.ends_with(&tail.map(String::from)),
+                kind == AdapterKind::Claude
+            );
+            assert_eq!(
+                args.contains(&"/m.json".to_owned()),
+                kind == AdapterKind::Claude
+            );
+        }
     }
 }
