@@ -85,7 +85,9 @@ After the draft PR is opened, the daemon always waits (up to 20 minutes) for eve
 
 ### Budget cap
 
-A job is capped by money, not tokens: `PIZZA_DELIVERY_BUDGET_CAP_USD` (default 10; `off` disables it) is checked against the cost agents report. The token cap still applies to stages whose agent reports no cost. Usage is read from Claude, agy and opencode output; Hermes usage is unknown. The token cap counts fresh input, cache writes and output, never cache reads. `pizza-delivery backfill-usage` corrects past runs from their saved output. A stage that overruns but finished its work is kept; the job parks only if stages remain.
+A job is capped by money, not tokens: `PIZZA_DELIVERY_BUDGET_CAP_USD` (default 10; `off` disables it) is checked against the cost agents report. The token cap still applies to stages whose agent reports no cost. Usage is read from Claude, agy and opencode output; Hermes usage is unknown. The token cap counts fresh input, cache writes and output, never cache reads. A total that includes runs of unknown usage is shown as a minimum, for example "at least $1.20, 2 runs unknown"; budget caps count the known part and each budget record says how many runs are unknown.
+
+`pizza-delivery backfill-usage` corrects past runs from their saved output and lists the runs it cannot correct. **Upgrade and restart the daemon first.** A daemon older than this version cannot read a corrected ledger, so copy the ledger before the backfill: without that copy you cannot go back to an older version. The command refuses to write while a running daemon is too old. A stage that overruns but finished its work is kept; the job parks only if stages remain.
 
 ## Submitting
 

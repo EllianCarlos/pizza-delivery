@@ -5,9 +5,14 @@ import type { InboxEntry } from "./InboxEntry";
 import type { JobView } from "./JobView";
 import type { PlanView } from "./PlanView";
 import type { PullRequestView } from "./PullRequestView";
+import type { Spend } from "./Spend";
 import type { StageView } from "./StageView";
 
 /**
  * Everything the job page needs in one response: the job detail plus its artifact list.
  */
-export type JobFullView = { artifacts: Array<ArtifactView>, job: JobView, plan: PlanView, stages: Array<StageView>, feedback: Array<InboxEntry>, events: Array<EventView>, pull_requests: Array<PullRequestView>, };
+export type JobFullView = { artifacts: Array<ArtifactView>, job: JobView, plan: PlanView, stages: Array<StageView>, feedback: Array<InboxEntry>, events: Array<EventView>, pull_requests: Array<PullRequestView>, 
+/**
+ * What every run of the job spent, earlier attempts and unstaged runs too.
+ */
+spend: Spend, };

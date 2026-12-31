@@ -89,7 +89,13 @@ fn every_agent_shows_its_usage_or_declares_it_unknown() -> std::io::Result<()> {
                     assert_eq!(usage, Usage::default(), "{case}");
                 }
                 UsageSupport::Parsed if r.exit_code == Some(0) && !r.case.ends_with("probe") => {
-                    assert_eq!(usage.quality, UsageQuality::Reported, "{case}");
+                    // opencode's recorded run ends inside its last step, which therefore
+                    // reports no counts.
+                    let expected = match case.as_str() {
+                        "opencode/normal" => UsageQuality::Estimated,
+                        _ => UsageQuality::Reported,
+                    };
+                    assert_eq!(usage.quality, expected, "{case}");
                     let (input, output) = (usage.input_tokens, usage.output_tokens);
                     assert!(input.is_some() && output.is_some(), "{case}: {usage:?}");
                     let parts = [

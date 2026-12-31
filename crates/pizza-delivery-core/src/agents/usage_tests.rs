@@ -83,6 +83,25 @@ fn opencode_adds_up_its_steps_with_reasoning_beside_output() {
 }
 
 #[test]
+fn a_cut_off_opencode_run_is_an_estimate() {
+    let start = r#"{"type":"step_start"}"#;
+    let finish = |reason: &str| {
+        format!(
+            r#"{{"type":"step_finish","part":{{"reason":"{reason}","tokens":{{"input":1,"output":1}}}}}}"#
+        )
+    };
+    let quality = |lines: &[&str]| usage(AdapterKind::Opencode, &lines.join("\n")).quality;
+    let (calls, stop) = (finish("tool-calls"), finish("stop"));
+
+    assert_eq!(quality(&[start, &calls, start]), UsageQuality::Estimated);
+    assert_eq!(quality(&[start, &calls]), UsageQuality::Estimated);
+    assert_eq!(
+        quality(&[start, &calls, start, &stop]),
+        UsageQuality::Reported
+    );
+}
+
+#[test]
 fn opencode_without_a_price_leaves_the_cost_unknown() {
     let step = r#"{"type":"step_finish","part":{"cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}}"#;
     assert_eq!(usage(AdapterKind::Opencode, step).cost_microusd, None);

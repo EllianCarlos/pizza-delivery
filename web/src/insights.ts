@@ -1,4 +1,6 @@
 /** Shapes of `GET /api/insights` and `GET /api/suppressions` (see insights.rs and suppress.rs in the core crate). */
+import type { Total } from "./generated/Total";
+
 export type CausePattern = {
   event: string;
   stage: string;
@@ -25,8 +27,8 @@ export type StageStat = {
   total_ms: number;
   avg_ms: number;
   max_ms: number;
-  tokens: number | null;
-  cost_microusd: number | null;
+  tokens: Total;
+  cost_microusd: Total;
 };
 
 export type LeaseExpiries = { holder: string; count: number; jobs: string[] };

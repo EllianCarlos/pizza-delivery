@@ -210,6 +210,15 @@ fn usage_is_recorded_with_unknown_values_left_empty() -> Result<()> {
     assert_eq!(usage.output_tokens, None);
     assert_eq!(usage.cost_microusd, None);
     assert_eq!(usage.wall_ms, Some(0));
+    let unknown = rig.timeline()?.into_iter().find_map(|e| match e.payload {
+        EventPayload::StageBudgetRecorded {
+            unknown_token_runs,
+            unknown_cost_runs,
+            ..
+        } => Some((unknown_token_runs, unknown_cost_runs)),
+        _ => None,
+    });
+    assert_eq!(unknown, Some((1, 1)));
     Ok(())
 }
 

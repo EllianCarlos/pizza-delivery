@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{Event, EventPayload};
 use crate::triage::Triage;
+use crate::usage::runs;
 
 /// SOP used when the owner has not written one.
 pub const DEFAULT_SOP: &str = "\
@@ -200,10 +201,12 @@ pub fn actual_runs(events: &[Event]) -> Vec<Ran> {
         })
     };
     let mut out: Vec<Ran> = vec![];
-    for e in events {
-        let EventPayload::AgentFinished { usage } = &e.payload else {
+    for run in runs(events) {
+        let Some(e) = run.finished.or(run.invoked) else {
             continue;
         };
+        // a run that never reported back still cost something
+        let usage = run.usage().cloned().unwrap_or_default();
         let Some(stage) = e.stage_id.as_deref().and_then(stage_of) else {
             continue;
         };
@@ -410,6 +413,41 @@ mod tests {
                 unknown_cost_runs: 0,
             }]
         );
+    }
+
+    #[test]
+    fn a_run_that_never_reported_back_counts_as_unknown_cost() {
+        let event = |seq, payload| Event {
+            id: format!("E{seq}"),
+            job_id: crate::id::JobId::new("J1"),
+            stage_id: Some("S1".to_owned()),
+            seq,
+            ts_ms: 0,
+            actor: crate::event::Actor::Daemon,
+            payload,
+        };
+        let events = [
+            event(
+                1,
+                EventPayload::StagePlanned {
+                    n: 1,
+                    name: "implement".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventPayload::AgentInvoked {
+                    agent: "a".to_owned(),
+                    template: "implement".to_owned(),
+                    version: 1,
+                    prompt_sha256: String::new(),
+                },
+            ),
+        ];
+
+        let ran = actual_runs(&events);
+
+        assert_eq!((ran[0].cost_microusd, ran[0].unknown_cost_runs), (None, 1));
     }
 
     #[test]

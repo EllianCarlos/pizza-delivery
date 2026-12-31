@@ -24,11 +24,13 @@ import {
   eventFamilies,
   formatCost,
   formatDuration,
-  formatTokens,
+  formatTotal,
   jobSummary,
+  stageCost,
   prStateText,
   problemsOf,
   stageRows,
+  stageTokens,
   toolCallsOf,
   labelArtifact,
   visibleEvents,
@@ -83,7 +85,7 @@ export function DetailPanel({
       <Box>
         <b>Total time</b> {formatDuration(summary.wallMs)}
         {" | "}
-        <b>Total cost</b> {formatCost(summary.costMicrousd)}
+        <b>Total cost</b> {formatTotal(summary.cost, formatCost)}
         {" | "}
         <b>Models</b> {summary.models.length > 0 ? summary.models.join(", ") : "-"}
       </Box>
@@ -132,8 +134,8 @@ export function DetailPanel({
             header: "Time",
             cell: (s) => formatDuration(s.wallMs) + (s.live ? " (running)" : ""),
           },
-          { id: "tokens", header: "Tokens", cell: (s) => formatTokens(s.inputTokens, s.outputTokens) },
-          { id: "cost", header: "Cost", cell: (s) => formatCost(s.costMicrousd) },
+          { id: "tokens", header: "Tokens (last run)", cell: stageTokens },
+          { id: "cost", header: "Cost (last run)", cell: stageCost },
         ]}
       />
       {problems.length > 0 && (

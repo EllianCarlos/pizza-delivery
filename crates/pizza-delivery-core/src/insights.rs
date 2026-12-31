@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::{Event, EventPayload};
 use crate::store::{Store, StoreError};
 use crate::suppress::is_no_issue_reply;
+use crate::usage::{runs, Total, Usage};
 
 type CauseKey = (String, String, String, String);
 const UNKNOWN: &str = "-";
@@ -51,9 +52,8 @@ pub struct StageStat {
     pub total_ms: u64,
     pub avg_ms: u64,
     pub max_ms: u64,
-    /// None when no run of this stage and agent reported it.
-    pub tokens: Option<u64>,
-    pub cost_microusd: Option<u64>,
+    pub tokens: Total,
+    pub cost_microusd: Total,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,8 +105,8 @@ struct StageAcc {
     runs: u32,
     total_ms: u64,
     max_ms: u64,
-    tokens: Option<u64>,
-    cost: Option<u64>,
+    tokens: Total,
+    cost: Total,
 }
 
 pub fn aggregate(events: &[Event]) -> Insights {
@@ -141,7 +141,6 @@ pub fn aggregate(events: &[Event]) -> Insights {
     let mut counted_no_issue: BTreeSet<&str> = BTreeSet::new();
     // job id -> the latest run that belongs to no stage (memorize, triage)
     let mut unstaged: HashMap<&str, (&str, i64)> = HashMap::new();
-    let add = |total: Option<u64>, n: Option<u64>| n.map(|n| total.unwrap_or(0) + n).or(total);
 
     for e in &sorted {
         let job = e.job_id.as_str();
@@ -180,8 +179,6 @@ pub fn aggregate(events: &[Event]) -> Insights {
                     acc.runs += 1;
                     acc.total_ms += ms;
                     acc.max_ms = acc.max_ms.max(ms);
-                    acc.tokens = add(acc.tokens, usage.total_tokens());
-                    acc.cost = add(acc.cost, usage.cost_microusd);
                 }
             }
             EventPayload::AgentInvoked { agent, .. } => {
@@ -189,12 +186,6 @@ pub fn aggregate(events: &[Event]) -> Insights {
                     open.insert(id.clone(), (agent.clone(), e.ts_ms));
                     last_agent.insert(id.clone(), agent.clone());
                 }
-            }
-            EventPayload::AgentFinished { usage } => {
-                let agent = usage.agent.clone().unwrap_or(agent);
-                let acc = stats.entry((stage, agent)).or_default();
-                acc.tokens = add(acc.tokens, usage.total_tokens());
-                acc.cost = add(acc.cost, usage.cost_microusd);
             }
             EventPayload::StageSucceeded {} => close(&mut stats),
             EventPayload::StageRetried { cause, .. } => {
@@ -269,6 +260,30 @@ pub fn aggregate(events: &[Event]) -> Insights {
     let recorded = feedback_by_job.iter().map(|f| f.recorded).sum();
     let dismissed = feedback_by_job.iter().map(|f| f.dismissed).sum();
     let no_issue = feedback_by_job.iter().map(|f| f.no_issue).sum();
+
+    let plain: Vec<Event> = sorted.iter().map(|e| (*e).clone()).collect();
+    for run in runs(&plain) {
+        let Some(e) = run.invoked.or(run.finished) else {
+            continue;
+        };
+        let name = match run.invoked.map(|e| &e.payload) {
+            Some(EventPayload::AgentInvoked { template, .. }) if e.stage_id.is_none() => {
+                template.clone()
+            }
+            _ => stage_name(e),
+        };
+        let agent = run
+            .usage()
+            .and_then(|u| u.agent.clone())
+            .or_else(|| match run.invoked.map(|e| &e.payload) {
+                Some(EventPayload::AgentInvoked { agent, .. }) => Some(agent.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| UNKNOWN.to_owned());
+        let acc = stats.entry((name, agent)).or_default();
+        acc.tokens.add(run.usage().and_then(Usage::total_tokens));
+        acc.cost.add(run.usage().and_then(|u| u.cost_microusd));
+    }
 
     let stages = stats
         .into_iter()
@@ -471,24 +486,36 @@ pub fn render_insights(insights: &Insights, json: bool) -> String {
             j.no_issue
         ));
     }
+    let spent: Vec<(String, String)> = insights
+        .stages
+        .iter()
+        .map(|s| {
+            (
+                s.tokens.text(|t| t.to_string()),
+                s.cost_microusd
+                    .text(|c| format!("${:.4}", c as f64 / 1_000_000.0)),
+            )
+        })
+        .collect();
+    let width = |texts: &mut dyn Iterator<Item = &String>, least: usize| {
+        texts.map(String::len).max().unwrap_or(0).max(least)
+    };
+    let tokens = width(&mut spent.iter().map(|s| &s.0), 10);
+    let cost = width(&mut spent.iter().map(|s| &s.1), 9);
     out.push_str(&format!(
-        "\nSTAGES\n  {:<12} {:<10} {:>5} {:>9} {:>9} {:>10} {:>9}\n",
+        "\nSTAGES\n  {:<12} {:<10} {:>5} {:>9} {:>9} {:>tokens$} {:>cost$}\n",
         "STAGE", "AGENT", "RUNS", "AVG", "MAX", "TOKENS", "COST"
     ));
-    for s in &insights.stages {
+    for (s, spent) in insights.stages.iter().zip(&spent) {
         out.push_str(&format!(
-            "  {:<12} {:<10} {:>5} {:>9} {:>9} {:>10} {:>9}\n",
+            "  {:<12} {:<10} {:>5} {:>9} {:>9} {:>tokens$} {:>cost$}\n",
             s.stage,
             s.agent,
             s.runs,
             secs(s.avg_ms),
             secs(s.max_ms),
-            s.tokens
-                .map_or_else(|| "unknown".to_owned(), |t| t.to_string()),
-            s.cost_microusd.map_or_else(
-                || "unknown".to_owned(),
-                |c| format!("${:.4}", c as f64 / 1_000_000.0)
-            )
+            spent.0,
+            spent.1,
         ));
     }
     out.push_str("\nLEASE EXPIRIES PER DAEMON RUN\n");
@@ -508,7 +535,6 @@ mod tests {
     use crate::id::JobId;
     use crate::resilience::RetryCause;
     use crate::schedule::Priority;
-    use crate::usage::Usage;
 
     struct Log {
         seq: u64,
@@ -633,6 +659,38 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_unknown_runs_is_listed_as_a_minimum() {
+        let run = |seq: u64, stage: &str, payload| Event {
+            id: format!("E{seq}"),
+            job_id: JobId::new("j1"),
+            stage_id: Some(stage.to_owned()),
+            seq,
+            ts_ms: 0,
+            actor: Actor::Daemon,
+            payload,
+        };
+        let finished = |cost: Option<u64>| EventPayload::AgentFinished {
+            usage: Usage {
+                agent: Some("a".to_owned()),
+                input_tokens: cost,
+                output_tokens: cost,
+                cost_microusd: cost,
+                ..Usage::default()
+            },
+        };
+        let events = [
+            run(1, "s1", finished(Some(1_200_000))),
+            run(2, "s1", finished(None)),
+            run(3, "s1", finished(None)),
+        ];
+
+        let text = render_insights(&aggregate(&events), false);
+
+        assert!(text.contains("at least 2400000, 2 runs unknown"), "{text}");
+        assert!(text.contains("at least $1.2000, 2 runs unknown"), "{text}");
+    }
+
+    #[test]
     fn stage_durations_run_from_agent_invoked_to_the_next_stage_event_with_cost() {
         let mut log = Log::new();
         log.plan("j1", "s1", "spec");
@@ -662,7 +720,10 @@ mod tests {
             (s.runs, s.total_ms, s.avg_ms, s.max_ms),
             (2, 4_000, 2_000, 3_000)
         );
-        assert_eq!((s.tokens, s.cost_microusd), (Some(150), Some(2_000)));
+        assert_eq!(
+            (s.tokens.known, s.cost_microusd.known),
+            (Some(150), Some(2_000))
+        );
     }
 
     #[test]

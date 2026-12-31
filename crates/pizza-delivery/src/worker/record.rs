@@ -1,4 +1,5 @@
 use super::*;
+use pizza_delivery_core::usage::job_spend;
 
 impl Worker<'_> {
     pub(super) fn record_budget(
@@ -20,6 +21,7 @@ impl Worker<'_> {
                 &self.config.budget_defaults,
             )
         });
+        let spend = job_spend(&events);
         self.append(
             job,
             stage,
@@ -31,6 +33,8 @@ impl Worker<'_> {
                 estimate_wall_ms: estimate.wall_ms,
                 actual_tokens,
                 actual_wall_ms,
+                unknown_token_runs: spend.tokens.unknown_runs,
+                unknown_cost_runs: spend.cost_microusd.unknown_runs,
             },
         )?;
         let events = self.with_store(|s| s.read_timeline(job))?;

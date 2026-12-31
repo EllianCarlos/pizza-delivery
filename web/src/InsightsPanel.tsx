@@ -5,6 +5,7 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import type { Api } from "./api";
 import { usePolled } from "./hooks";
+import { formatTotal } from "./model";
 import { causeLabel, dollars, percent, seconds } from "./insights";
 
 const NONE = <Box color="text-status-inactive">None</Box>;
@@ -60,8 +61,8 @@ export function InsightsPanel({ api }: { api: Api }) {
           { id: "runs", header: "Runs", cell: (s) => s.runs },
           { id: "avg", header: "Average", cell: (s) => seconds(s.avg_ms) },
           { id: "max", header: "Longest", cell: (s) => seconds(s.max_ms) },
-          { id: "tokens", header: "Tokens", cell: (s) => s.tokens ?? "unknown" },
-          { id: "cost", header: "Cost", cell: (s) => (s.cost_microusd === null ? "unknown" : dollars(s.cost_microusd)) },
+          { id: "tokens", header: "Tokens", cell: (s) => formatTotal(s.tokens, String) },
+          { id: "cost", header: "Cost", cell: (s) => formatTotal(s.cost_microusd, dollars) },
         ]}
       />
       <Table

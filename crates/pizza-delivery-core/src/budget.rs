@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::backfill::effective;
 use crate::event::{Event, EventPayload};
 use crate::triage::{Feedback, PlannedStage};
+use crate::usage::{job_spend, Total};
 
 pub const DEFAULT_CAP_TOKENS: u64 = 5_000_000;
 /// Default per-job spend cap: $10.
@@ -189,11 +190,27 @@ fn dollars(microusd: u64) -> String {
 pub fn actual_overrun(events: &[Event], cap: &Cap) -> Option<Feedback> {
     let events = &*effective(events);
     let over = |text: String| Some(Feedback::new("budget", "high", text, None));
+    let spend = job_spend(events);
+    // the known part against its cap, saying so when some runs are missing from it
+    let spent = |known: u64, unknown_runs: u32, show: &dyn Fn(u64) -> String| {
+        let text = Total {
+            known: Some(known),
+            unknown_runs,
+        }
+        .text(show);
+        if unknown_runs == 0 {
+            text
+        } else {
+            format!("{text},")
+        }
+    };
+    let tokens = |n: u64| format!("{n} tokens");
     let Some(cap_usd) = cap.microusd else {
         let total = actual_total(events);
         return (total > cap.tokens).then_some(()).and_then(|()| {
             over(format!(
-                "actual usage of {total} tokens exceeds the job budget cap of {}",
+                "actual usage of {} exceeds the job budget cap of {}",
+                spent(total, spend.tokens.unknown_runs, &tokens),
                 cap.tokens
             ))
         });
@@ -202,7 +219,7 @@ pub fn actual_overrun(events: &[Event], cap: &Cap) -> Option<Feedback> {
     if cost > cap_usd {
         return over(format!(
             "actual cost of {} exceeds the job cost cap of {}",
-            dollars(cost),
+            spent(cost, spend.cost_microusd.unknown_runs, &dollars),
             dollars(cap_usd)
         ));
     }
@@ -220,7 +237,8 @@ pub fn actual_overrun(events: &[Event], cap: &Cap) -> Option<Feedback> {
         .sum();
     (uncosted > cap.tokens).then_some(()).and_then(|()| {
         over(format!(
-            "actual usage of {uncosted} tokens on agents that report no cost exceeds the job budget cap of {}",
+            "actual usage of {} on agents that report no cost exceeds the job budget cap of {}",
+            spent(uncosted, spend.tokens.unknown_runs, &tokens),
             cap.tokens
         ))
     })
@@ -304,6 +322,8 @@ mod tests {
             estimate_tokens: 1,
             estimate_wall_ms: 1,
             actual_tokens: tokens,
+            unknown_token_runs: 0,
+            unknown_cost_runs: 0,
             actual_wall_ms: wall,
         }
     }
@@ -395,6 +415,32 @@ mod tests {
         assert_eq!(
             actual_overrun(&events, &Cap::tokens_only(109)).map(|f| f.severity),
             Some("high".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_overrun_says_that_runs_of_unknown_size_are_missing_from_it() {
+        let event = |payload| Event {
+            id: "E".to_owned(),
+            job_id: JobId::new("J1"),
+            stage_id: Some("S1".to_owned()),
+            seq: 0,
+            ts_ms: 0,
+            actor: Actor::Daemon,
+            payload,
+        };
+        let events = vec![
+            event(EventPayload::AgentFinished {
+                usage: Default::default(),
+            }),
+            event(recorded("implement", Some(200), Some(1))),
+        ];
+
+        let text = actual_overrun(&events, &Cap::tokens_only(100)).map(|f| f.text);
+
+        assert_eq!(
+            text.as_deref(),
+            Some("actual usage of at least 200 tokens, 1 run unknown, exceeds the job budget cap of 100")
         );
     }
 

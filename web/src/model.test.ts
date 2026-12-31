@@ -14,6 +14,9 @@ import {
   formatCost,
   formatDuration,
   formatTokens,
+  formatTotal,
+  stageCost,
+  stageTokens,
   groupByState,
   hashFor,
   jobSummary,
@@ -108,7 +111,8 @@ test("a lane has one segment per planned stage in plan order, with run state whe
       { id: "S2", n: 2, name: "implement", state: "running", attempt: 1, usage: null },
     ],
     feedback: [],
-    pull_requests: [],
+    spend: { tokens: { known: null, unknown_runs: 0 }, cost_microusd: { known: null, unknown_runs: 0 } },
+  pull_requests: [],
     events: [],
   } satisfies JobDetailView;
   expect(segmentsOf(detail)).toEqual([
@@ -145,6 +149,7 @@ const stage = (id: string, name: string, state: StageView["state"], u: StageView
 });
 
 const detailOf = (stages: StageView[], events: EventView[]): JobDetailView => ({
+  spend: { tokens: { known: null, unknown_runs: 0 }, cost_microusd: { known: null, unknown_runs: 0 } },
   job: job("A", "running"),
   plan: { stages: [] },
   stages,
@@ -176,6 +181,7 @@ test("a finished stage shows its recorded usage", () => {
       agent: "claude",
       wallMs: 65_000,
       live: false,
+      finished: true,
       inputTokens: 1200,
       outputTokens: 300,
       costMicrousd: 25_000,
@@ -198,18 +204,35 @@ test("a running stage without a start event has unknown wall time", () => {
   expect(rows[0]).toMatchObject({ wallMs: null, live: true });
 });
 
-test("the job summary totals time and cost and lists the distinct models", () => {
+test("the job summary totals time, takes the cost from every run and lists the distinct models", () => {
   const stages = [
     stage("S1", "spec", "succeeded", usage()),
     stage("S2", "implement", "succeeded", usage({ model: "claude-opus", cost_microusd: 75_000, wall_ms: 5_000 })),
     stage("S3", "review", "succeeded", usage({ model: "claude-sonnet-5-5", cost_microusd: null, wall_ms: null })),
   ];
-  expect(jobSummary(detailOf(stages, []), 0)).toEqual({
-    wallMs: 70_000,
-    costMicrousd: 100_000,
-    models: ["claude-opus", "claude-sonnet-5-5"],
-  });
-  expect(jobSummary(detailOf([], []), 0)).toEqual({ wallMs: null, costMicrousd: null, models: [] });
+  const cost = { known: 1_200_000, unknown_runs: 2 };
+  const detail = detailOf(stages, []);
+  const summary = jobSummary({ ...detail, spend: { ...detail.spend, cost_microusd: cost } }, 0);
+  expect(summary).toEqual({ wallMs: 70_000, cost, models: ["claude-opus", "claude-sonnet-5-5"] });
+  expect(formatTotal(summary.cost, formatCost)).toBe("at least $1.2000, 2 runs unknown");
+});
+
+test("a sum is shown as the total only when every run is in it", () => {
+  const show = (known: number | null, unknown_runs: number) => formatTotal({ known, unknown_runs }, formatCost);
+  expect(show(25_000, 0)).toBe("$0.0250");
+  expect(show(25_000, 1)).toBe("at least $0.0250, 1 run unknown");
+  expect(show(null, 3)).toBe("unknown");
+  expect(show(null, 0)).toBe("-");
+});
+
+test("a finished run without counts reads unknown, a stage that has not run stays empty", () => {
+  const unpriced = usage({ cost_microusd: null, input_tokens: null, output_tokens: null });
+  const [done, waiting] = stageRows(
+    detailOf([stage("S1", "spec", "succeeded", unpriced), stage("S2", "implement", "queued", null)], []),
+    0,
+  );
+  expect([stageCost(done!), stageTokens(done!)]).toEqual(["unknown", "unknown"]);
+  expect([stageCost(waiting!), stageTokens(waiting!)]).toEqual(["-", "-"]);
 });
 
 test("tool calls are read from tool-called events, tolerating odd payloads", () => {

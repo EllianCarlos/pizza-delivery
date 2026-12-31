@@ -237,6 +237,7 @@ enum Command {
         path: Vec<String>,
     },
     /// Read saved agent output again and record corrected token usage
+    #[command(after_help = backfill::UPGRADE_NOTE)]
     BackfillUsage {
         /// Ledger to correct [default: the one in the data directory]
         #[arg(long)]
@@ -557,6 +558,10 @@ fn present(reply: Result<Response, ClientError>, mode: OutputMode) -> ProcessExi
             exit(ExitCode::Success)
         }
         Ok(Response::Stopped) => exit(ExitCode::Success),
+        Ok(Response::Version { version }) => {
+            println!("{version}");
+            exit(ExitCode::Success)
+        }
         Ok(Response::Error { error }) => {
             eprintln!("error: {}", error.message);
             for id in &error.matches {

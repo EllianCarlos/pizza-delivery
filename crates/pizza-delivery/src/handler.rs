@@ -369,6 +369,9 @@ pub fn handle(request: Request, store: &mut dyn Store, env: &dyn Env) -> Respons
                 (_, Err(e)) => internal(e),
             }
         }
+        Request::Version => Response::Version {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
         Request::Quota => match store.quota_events() {
             Ok(events) => {
                 let now_ms = env.now_ms();

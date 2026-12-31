@@ -17,6 +17,9 @@ use crate::triage::{Outcome, TriageOptions};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Request {
+    /// Which daemon is running. One too old to know the question cannot read a
+    /// backfilled ledger either.
+    Version,
     Submit {
         prompt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,6 +130,9 @@ impl ApiError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Response {
+    Version {
+        version: String,
+    },
     Submitted {
         id: JobId,
         short_id: String,

@@ -26,6 +26,7 @@ fn has_error_event(stdout: &str) -> bool {
 /// Every `step_finish` carries the tokens of that step alone, so they add up.
 /// Reasoning and both cache counts stand beside `input` and `output`. A cost of
 /// zero is what opencode writes for a model it has no price for: unknown.
+/// A run cut off before its closing step only adds up to an estimate.
 fn usage(stdout: &str) -> Usage {
     let mut counts = Counts::default();
     let mut cost = 0.0;
@@ -53,9 +54,31 @@ fn usage(stdout: &str) -> Usage {
     if steps == 0 {
         return Usage::default();
     }
-    let mut usage = Usage::counted(counts, UsageQuality::Reported);
+    let quality = if cut_off(stdout) {
+        UsageQuality::Estimated
+    } else {
+        UsageQuality::Reported
+    };
+    let mut usage = Usage::counted(counts, quality);
     usage.cost_microusd = (cost > 0.0).then(|| (cost * 1_000_000.0).round() as u64);
     usage
+}
+
+/// Whether the last step was still open, or closed only to call tools, after
+/// which opencode always starts another.
+fn cut_off(stdout: &str) -> bool {
+    stdout
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find_map(|v| match v.get("type").and_then(Value::as_str) {
+            Some("step_start") => Some(true),
+            Some("step_finish") => {
+                Some(v.pointer("/part/reason").and_then(Value::as_str) == Some("tool-calls"))
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 fn classify(run: &RawRun<'_>, _required_skill: Option<&str>) -> Classified {

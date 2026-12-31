@@ -9,6 +9,7 @@ use crate::job::JobState;
 use crate::quota::QuotaView;
 use crate::stage::{fold_stages, StageView};
 use crate::triage::current_plan;
+use crate::usage::{job_spend, Spend};
 
 pub const BOARD_COLUMNS: [JobState; 7] = [
     JobState::Queued,
@@ -86,6 +87,8 @@ pub struct JobDetailView {
     pub feedback: Vec<InboxEntry>,
     pub events: Vec<EventView>,
     pub pull_requests: Vec<PullRequestView>,
+    /// What every run of the job spent, earlier attempts and unstaged runs too.
+    pub spend: Spend,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -323,6 +326,7 @@ pub fn job_detail(job: JobView, events: &[(u64, Event)], inbox: &[InboxEntry]) -
         stages: fold_stages(&plain),
         events: events.iter().map(|(c, e)| event_view(*c, e)).collect(),
         pull_requests: pull_requests(&plain),
+        spend: job_spend(&plain),
         job,
     }
 }

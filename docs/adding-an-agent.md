@@ -38,4 +38,4 @@ Names of particular models in the web form (`web/src/options.ts`) are suggestion
 | opencode | Every `step_finish` added up; `reasoning` and the cache counts are beside `input` and `output`. A cost of 0 means no price: unknown. |
 | hermes | Unknown. |
 
-After a parser fix, `pizza-delivery backfill-usage` reads saved output again and records `usage-backfilled` events. Old events are not edited, and a second run adds nothing. Runs that saved no output (memorize and triage runs from before they were recorded, and runs that never finished) stay unknown.
+A run cut off before its closing step (opencode) is marked estimated. After a parser fix, `pizza-delivery backfill-usage` reads saved output again and records `usage-backfilled` events. Old events are not edited, and a second run adds nothing. Runs that saved no output (memorize and triage runs from before they were recorded, and runs that never finished) stay unknown.

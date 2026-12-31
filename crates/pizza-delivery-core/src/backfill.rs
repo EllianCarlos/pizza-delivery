@@ -206,6 +206,8 @@ mod tests {
                     estimate_wall_ms: 1,
                     actual_tokens: Some(0),
                     actual_wall_ms: Some(9),
+                    unknown_token_runs: 0,
+                    unknown_cost_runs: 0,
                 },
             ),
         ]

@@ -224,6 +224,13 @@ pub enum EventPayload {
         estimate_wall_ms: u64,
         actual_tokens: Option<u64>,
         actual_wall_ms: Option<u64>,
+        /// Runs of the job so far whose token count is unknown, so missing from
+        /// what is held against the token cap.
+        #[serde(default)]
+        unknown_token_runs: u32,
+        /// The same for runs whose cost is unknown.
+        #[serde(default)]
+        unknown_cost_runs: u32,
     },
     WriteBack {
         store: String,
