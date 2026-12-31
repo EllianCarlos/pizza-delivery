@@ -85,7 +85,7 @@ export function DetailPanel({
       <Box>
         <b>Total time</b> {formatDuration(summary.wallMs)}
         {" | "}
-        <b>Total cost</b> {formatTotal(summary.cost, formatCost)}
+        <b>{anyRunning ? "Cost so far" : "Total cost"}</b> {formatTotal(summary.cost, formatCost)}
         {" | "}
         <b>Models</b> {summary.models.length > 0 ? summary.models.join(", ") : "-"}
       </Box>

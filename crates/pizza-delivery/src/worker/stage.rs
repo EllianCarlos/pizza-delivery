@@ -290,16 +290,6 @@ impl Worker<'_> {
             ))));
         };
         let rendered = rendered.with_interruption_note(note);
-        self.append(
-            &job.id,
-            stage,
-            EventPayload::AgentInvoked {
-                agent: candidate.agent.clone(),
-                template: rendered.template.clone(),
-                version: rendered.version,
-                prompt_sha256: rendered.prompt_sha256.clone(),
-            },
-        )?;
         let egress_rel = run.relative.join("egress-requests.log");
         let egress_log = self.config.data_dir.join(&egress_rel);
         if egress_log.exists() {
@@ -371,23 +361,39 @@ impl Worker<'_> {
             egress_log: egress_log.clone(),
         };
         let started = self.env.now_ms();
-        let output = agent.run(&invocation, &mut |pid| {
-            let start = start_ticks(pid).unwrap_or_default();
-            if let Some(claim) = self.claim {
-                if let Ok(mut agent) = claim.agent.lock() {
-                    *agent = Some((pid, start));
+        let (output, spawned) = crate::agent::run_recorded(
+            agent,
+            &invocation,
+            |pid| {
+                let start = start_ticks(pid).unwrap_or_default();
+                if let Some(claim) = self.claim {
+                    if let Ok(mut agent) = claim.agent.lock() {
+                        *agent = Some((pid, start));
+                    }
+                    let recorded = self.with_store(|s| {
+                        s.set_lease_process(&claimed.stage_id, &claim.token, pid, start)
+                    });
+                    if let Ok(false) = recorded {
+                        kill_group(pid);
+                    }
                 }
-                let recorded = self.with_store(|s| {
-                    s.set_lease_process(&claimed.stage_id, &claim.token, pid, start)
-                });
-                if let Ok(false) = recorded {
-                    kill_group(pid);
+                if self.cancelled(&job.id) {
+                    terminate_group(pid);
                 }
-            }
-            if self.cancelled(&job.id) {
-                terminate_group(pid);
-            }
-        });
+            },
+            || {
+                self.append(
+                    &job.id,
+                    stage,
+                    EventPayload::AgentInvoked {
+                        agent: candidate.agent.clone(),
+                        template: rendered.template.clone(),
+                        version: rendered.version,
+                        prompt_sha256: rendered.prompt_sha256.clone(),
+                    },
+                )
+            },
+        )?;
         let requested = std::fs::read_to_string(&egress_log).unwrap_or_default();
         let blocked = blocked_hosts(&sandbox.egress_allowlist, &requested);
         for host in &blocked {
@@ -405,6 +411,21 @@ impl Worker<'_> {
             }
             Err(e) => {
                 self.audit(claimed, &sandbox, blocked, activations)?;
+                if spawned {
+                    self.append(
+                        &job.id,
+                        stage,
+                        EventPayload::AgentFinished {
+                            usage: pizza_delivery_core::Usage {
+                                model: candidate.model.clone(),
+                                wall_ms: u64::try_from(self.env.now_ms() - started).ok(),
+                                agent: Some(candidate.agent.clone()),
+                                candidate_position: u32::try_from(position).ok(),
+                                ..Default::default()
+                            },
+                        },
+                    )?;
+                }
                 return Ok(Attempt::Settled(Verdict::Fail(format!("agent: {e:#}"))));
             }
         };

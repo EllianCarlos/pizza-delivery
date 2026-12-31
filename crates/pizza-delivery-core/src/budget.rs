@@ -192,13 +192,13 @@ pub fn actual_overrun(events: &[Event], cap: &Cap) -> Option<Feedback> {
     let over = |text: String| Some(Feedback::new("budget", "high", text, None));
     let spend = job_spend(events);
     // the known part against its cap, saying so when some runs are missing from it
-    let spent = |known: u64, unknown_runs: u32, show: &dyn Fn(u64) -> String| {
+    let spent = |known: u64, total: Total, show: &dyn Fn(u64) -> String| {
         let text = Total {
             known: Some(known),
-            unknown_runs,
+            ..total
         }
         .text(show);
-        if unknown_runs == 0 {
+        if total.unknown_runs == 0 && total.estimated_runs == 0 {
             text
         } else {
             format!("{text},")
@@ -210,7 +210,7 @@ pub fn actual_overrun(events: &[Event], cap: &Cap) -> Option<Feedback> {
         return (total > cap.tokens).then_some(()).and_then(|()| {
             over(format!(
                 "actual usage of {} exceeds the job budget cap of {}",
-                spent(total, spend.tokens.unknown_runs, &tokens),
+                spent(total, spend.tokens, &tokens),
                 cap.tokens
             ))
         });
@@ -219,26 +219,21 @@ pub fn actual_overrun(events: &[Event], cap: &Cap) -> Option<Feedback> {
     if cost > cap_usd {
         return over(format!(
             "actual cost of {} exceeds the job cost cap of {}",
-            spent(cost, spend.cost_microusd.unknown_runs, &dollars),
+            spent(cost, spend.cost_microusd, &dollars),
             dollars(cap_usd)
         ));
     }
     let costed = costed_stages(events);
-    let uncosted: u64 = events
+    let uncosted_events: Vec<_> = events
         .iter()
         .filter(|e| !e.stage_id.as_deref().is_some_and(|id| costed.contains(&id)))
-        .map(|e| match &e.payload {
-            EventPayload::StageBudgetRecorded {
-                actual_tokens: Some(t),
-                ..
-            } => *t,
-            _ => 0,
-        })
-        .sum();
+        .cloned()
+        .collect();
+    let uncosted = actual_total(&uncosted_events);
     (uncosted > cap.tokens).then_some(()).and_then(|()| {
         over(format!(
             "actual usage of {} on agents that report no cost exceeds the job budget cap of {}",
-            spent(uncosted, spend.tokens.unknown_runs, &tokens),
+            spent(uncosted, job_spend(&uncosted_events).tokens, &tokens),
             cap.tokens
         ))
     })
@@ -324,6 +319,8 @@ mod tests {
             actual_tokens: tokens,
             unknown_token_runs: 0,
             unknown_cost_runs: 0,
+            estimated_token_runs: 0,
+            estimated_cost_runs: 0,
             actual_wall_ms: wall,
         }
     }

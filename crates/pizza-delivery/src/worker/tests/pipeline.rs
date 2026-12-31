@@ -64,10 +64,14 @@ fn every_invocation_records_an_audit_entry_with_all_fields() -> Result<()> {
 }
 
 #[test]
-fn a_failed_agent_run_is_audited_too() -> Result<()> {
+fn a_failed_launch_is_audited_without_recording_agent_spend() -> Result<()> {
     let rig = Rig::new(vec![])?;
     rig.worker().tick()?;
+
     assert_eq!(rig.audits()?.len(), 1);
+    assert!(!rig.kinds()?.contains(&"agent-invoked"));
+    let spend = pizza_delivery_core::usage::job_spend(&rig.timeline()?);
+    assert_eq!(spend.cost_microusd.text(|n| n.to_string()), "-");
     Ok(())
 }
 

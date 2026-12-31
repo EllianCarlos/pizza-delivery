@@ -453,23 +453,32 @@ impl TieBreaker for AgentTieBreaker<'_> {
             mcp_config: None,
             max_cost_usd: None,
         };
-        let output = self.agent.run(&invocation, &mut |_| {}).ok()?;
-        let classified = classify(
-            AdapterKind::Claude,
-            &RawRun {
-                exit_code: output.exit_code,
-                stdout: &output.stdout,
-                stderr: &output.stderr,
-                timed_out: output.timed_out,
-            },
-            None,
-        );
+        let mut spawned = false;
+        let output = self.agent.run(&invocation, &mut |_| spawned = true);
+        let usage = match &output {
+            Ok(output) => {
+                classify(
+                    AdapterKind::Claude,
+                    &RawRun {
+                        exit_code: output.exit_code,
+                        stdout: &output.stdout,
+                        stderr: &output.stderr,
+                        timed_out: output.timed_out,
+                    },
+                    None,
+                )
+                .usage
+            }
+            Err(_) if spawned => Default::default(),
+            Err(_) => return None,
+        };
         if let Ok(mut run) = self.run.lock() {
             *run = Some(TieRun {
                 prompt_sha256,
-                usage: classified.usage,
+                usage,
             });
         }
+        let output = output.ok()?;
         if output.timed_out {
             return None;
         }

@@ -8,4 +8,4 @@ export type Total = {
 /**
  * The sum of the known parts. None when no part is known.
  */
-known: number | null, unknown_runs: number, };
+known: number | null, unknown_runs: number, estimated_runs: number, };

@@ -208,6 +208,8 @@ mod tests {
                     actual_wall_ms: Some(9),
                     unknown_token_runs: 0,
                     unknown_cost_runs: 0,
+                    estimated_token_runs: 0,
+                    estimated_cost_runs: 0,
                 },
             ),
         ]

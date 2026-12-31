@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{Event, EventPayload};
 use crate::triage::Triage;
-use crate::usage::runs;
+use crate::usage::{runs, Total};
 
 /// SOP used when the owner has not written one.
 pub const DEFAULT_SOP: &str = "\
@@ -92,6 +92,10 @@ pub struct ShadowRow {
     pub actual: Option<String>,
     pub agrees: bool,
     pub cost_microusd: Option<u64>,
+    #[serde(default)]
+    pub unknown_cost_runs: u32,
+    #[serde(default)]
+    pub estimated_cost_runs: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +106,9 @@ pub struct ShadowRecord {
     pub cost_microusd: Option<u64>,
     /// Runs whose cost is unknown, and so is not part of the sum.
     #[serde(default)]
-    pub unknown_cost_runs: usize,
+    pub unknown_cost_runs: u32,
+    #[serde(default)]
+    pub estimated_cost_runs: u32,
     pub rows: Vec<ShadowRow>,
     pub agreed: usize,
     pub compared: usize,
@@ -185,8 +191,7 @@ fn family(model: &str) -> &str {
 pub struct Ran {
     pub stage: String,
     pub model: String,
-    pub cost_microusd: Option<u64>,
-    pub unknown_cost_runs: usize,
+    pub cost: Total,
 }
 
 /// The model each stage last ran on, and its cost summed over attempts.
@@ -214,26 +219,14 @@ pub fn actual_runs(events: &[Event]) -> Vec<Ran> {
             .iter()
             .position(|r| r.stage == stage)
             .map(|i| out.remove(i));
-        let cost = match (
-            earlier.as_ref().and_then(|r| r.cost_microusd),
-            usage.cost_microusd,
-        ) {
-            (None, None) => None,
-            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
-        };
-        let unknown_cost_runs = earlier.as_ref().map_or(0, |r| r.unknown_cost_runs)
-            + usize::from(usage.cost_microusd.is_none());
+        let mut cost = earlier.as_ref().map(|r| r.cost).unwrap_or_default();
+        cost.add(usage.cost_microusd, usage.quality);
         let model = usage
             .model
             .clone()
             .or_else(|| earlier.map(|r| r.model))
             .unwrap_or_default();
-        out.push(Ran {
-            stage,
-            model,
-            cost_microusd: cost,
-            unknown_cost_runs,
-        });
+        out.push(Ran { stage, model, cost });
     }
     out
 }
@@ -259,7 +252,9 @@ pub fn compare(
                 reason: pick.map(|p| p.reason.clone()).filter(|r| !r.is_empty()),
                 actual: ran.map(|r| r.model.clone()),
                 agrees,
-                cost_microusd: ran.and_then(|r| r.cost_microusd),
+                cost_microusd: ran.and_then(|r| r.cost.known),
+                unknown_cost_runs: ran.map_or(0, |r| r.cost.unknown_runs),
+                estimated_cost_runs: ran.map_or(0, |r| r.cost.estimated_runs),
             }
         })
         .collect();
@@ -273,9 +268,10 @@ pub fn compare(
         arm: decision.arm.clone(),
         cost_microusd: actual
             .iter()
-            .filter_map(|r| r.cost_microusd)
-            .reduce(|a, b| a + b),
-        unknown_cost_runs: actual.iter().map(|r| r.unknown_cost_runs).sum(),
+            .filter_map(|r| r.cost.known)
+            .reduce(u64::saturating_add),
+        unknown_cost_runs: actual.iter().map(|r| r.cost.unknown_runs).sum(),
+        estimated_cost_runs: actual.iter().map(|r| r.cost.estimated_runs).sum(),
         rows,
         agreed,
         compared,
@@ -320,8 +316,10 @@ mod tests {
         let ran = |stage: &str, model: &str, cost: u64| Ran {
             stage: stage.into(),
             model: model.into(),
-            cost_microusd: Some(cost),
-            unknown_cost_runs: 0,
+            cost: Total {
+                known: Some(cost),
+                ..Total::default()
+            },
         };
         let actual = vec![
             ran("implement", "claude-sonnet-5-5", 2_000_000),
@@ -409,8 +407,10 @@ mod tests {
             vec![Ran {
                 stage: "implement".into(),
                 model: "sonnet".into(),
-                cost_microusd: Some(500),
-                unknown_cost_runs: 0,
+                cost: Total {
+                    known: Some(500),
+                    ..Total::default()
+                },
             }]
         );
     }
@@ -443,11 +443,12 @@ mod tests {
                     prompt_sha256: String::new(),
                 },
             ),
+            event(3, EventPayload::JobCancelled {}),
         ];
 
         let ran = actual_runs(&events);
 
-        assert_eq!((ran[0].cost_microusd, ran[0].unknown_cost_runs), (None, 1));
+        assert_eq!((ran[0].cost.known, ran[0].cost.unknown_runs), (None, 1));
     }
 
     #[test]
@@ -461,10 +462,17 @@ mod tests {
         let actual = vec![Ran {
             stage: "implement".to_owned(),
             model: "m".to_owned(),
-            cost_microusd: None,
-            unknown_cost_runs: 2,
+            cost: Total {
+                known: Some(500_000),
+                unknown_runs: 2,
+                estimated_runs: 1,
+            },
         }];
-        let r = compare(&decision, &[], &actual, "completed");
-        assert_eq!((r.cost_microusd, r.unknown_cost_runs), (None, 2));
+        let r = compare(&decision, &["implement".to_owned()], &actual, "completed");
+        assert_eq!((r.cost_microusd, r.unknown_cost_runs), (Some(500_000), 2));
+        let json = serde_json::to_value(r).expect("serialize model shadow record");
+        assert_eq!(json["rows"][0]["unknown_cost_runs"], 2);
+        assert_eq!(json["rows"][0]["estimated_cost_runs"], 1);
+        assert_eq!(json["estimated_cost_runs"], 1);
     }
 }

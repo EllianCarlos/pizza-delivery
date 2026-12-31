@@ -111,7 +111,7 @@ test("a lane has one segment per planned stage in plan order, with run state whe
       { id: "S2", n: 2, name: "implement", state: "running", attempt: 1, usage: null },
     ],
     feedback: [],
-    spend: { tokens: { known: null, unknown_runs: 0 }, cost_microusd: { known: null, unknown_runs: 0 } },
+    spend: { tokens: { known: null, unknown_runs: 0, estimated_runs: 0 }, cost_microusd: { known: null, unknown_runs: 0, estimated_runs: 0 } },
   pull_requests: [],
     events: [],
   } satisfies JobDetailView;
@@ -149,7 +149,7 @@ const stage = (id: string, name: string, state: StageView["state"], u: StageView
 });
 
 const detailOf = (stages: StageView[], events: EventView[]): JobDetailView => ({
-  spend: { tokens: { known: null, unknown_runs: 0 }, cost_microusd: { known: null, unknown_runs: 0 } },
+  spend: { tokens: { known: null, unknown_runs: 0, estimated_runs: 0 }, cost_microusd: { known: null, unknown_runs: 0, estimated_runs: 0 } },
   job: job("A", "running"),
   plan: { stages: [] },
   stages,
@@ -182,6 +182,7 @@ test("a finished stage shows its recorded usage", () => {
       wallMs: 65_000,
       live: false,
       finished: true,
+      estimated: false,
       inputTokens: 1200,
       outputTokens: 300,
       costMicrousd: 25_000,
@@ -210,7 +211,7 @@ test("the job summary totals time, takes the cost from every run and lists the d
     stage("S2", "implement", "succeeded", usage({ model: "claude-opus", cost_microusd: 75_000, wall_ms: 5_000 })),
     stage("S3", "review", "succeeded", usage({ model: "claude-sonnet-5-5", cost_microusd: null, wall_ms: null })),
   ];
-  const cost = { known: 1_200_000, unknown_runs: 2 };
+  const cost = { known: 1_200_000, unknown_runs: 2, estimated_runs: 0 };
   const detail = detailOf(stages, []);
   const summary = jobSummary({ ...detail, spend: { ...detail.spend, cost_microusd: cost } }, 0);
   expect(summary).toEqual({ wallMs: 70_000, cost, models: ["claude-opus", "claude-sonnet-5-5"] });
@@ -218,7 +219,7 @@ test("the job summary totals time, takes the cost from every run and lists the d
 });
 
 test("a sum is shown as the total only when every run is in it", () => {
-  const show = (known: number | null, unknown_runs: number) => formatTotal({ known, unknown_runs }, formatCost);
+  const show = (known: number | null, unknown_runs: number) => formatTotal({ known, unknown_runs, estimated_runs: 0 }, formatCost);
   expect(show(25_000, 0)).toBe("$0.0250");
   expect(show(25_000, 1)).toBe("at least $0.0250, 1 run unknown");
   expect(show(null, 3)).toBe("unknown");

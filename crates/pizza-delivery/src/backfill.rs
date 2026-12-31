@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use pizza_delivery_core::agents::AdapterKind;
@@ -14,7 +15,7 @@ use pizza_delivery_core::routing::RoutingConfig;
 use pizza_delivery_core::store::{NewEvent, Store};
 use sha2::{Digest, Sha256};
 
-use crate::client::{send, ClientError, Start};
+use crate::client::{send_to_running, ClientError};
 use crate::config::Config;
 use crate::sqlite_store::SqliteStore;
 
@@ -26,7 +27,7 @@ copy of the ledger made before the backfill.";
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Tally {
     pub corrected: u32,
-    /// Already right, or the output carries no counts.
+    /// Already right.
     pub unchanged: u32,
     /// Why each run that could not be read again keeps its recorded usage.
     pub not_correctable: Vec<String>,
@@ -80,7 +81,17 @@ pub fn backfill(
                 _ => None,
             });
             let Some(payload) = recorded.and_then(|r| correction(&run, r, kind, &stdout)) else {
-                tally.unchanged += 1;
+                if recorded.is_some_and(|r| r.total_tokens().is_some() || r.cost_microusd.is_some())
+                {
+                    tally.unchanged += 1;
+                } else {
+                    tally.not_correctable.push(format!(
+                        "job {} {}: saved output {} contains no usable counts",
+                        job.id.as_str(),
+                        run.agent,
+                        run.raw_path
+                    ));
+                }
                 continue;
             };
             store.append_event(NewEvent {
@@ -103,7 +114,7 @@ fn check_daemon(reply: Result<Response, ClientError>) -> Result<()> {
     match reply {
         Ok(Response::Version { .. }) | Err(ClientError::Unreachable(_)) => Ok(()),
         _ => bail!(
-            "a running daemon is too old to read a corrected ledger; upgrade and restart it, \
+            "the daemon did not confirm it can read a corrected ledger; upgrade and restart it, \
              then run the backfill again"
         ),
     }
@@ -112,7 +123,11 @@ fn check_daemon(reply: Result<Response, ClientError>) -> Result<()> {
 pub fn run(config: &Config, ledger: &Path, data_dir: &Path) -> Result<()> {
     let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
     if same(ledger, &config.db_path()) {
-        check_daemon(send(config, &Request::Version, Start::Never))?;
+        check_daemon(send_to_running(
+            config,
+            &Request::Version,
+            Duration::from_secs(2),
+        ))?;
     }
     let mut store = SqliteStore::open(ledger)
         .with_context(|| format!("opening the ledger {}", ledger.display()))?;
@@ -178,7 +193,11 @@ mod tests {
     fn a_finished_job_is_corrected_once_from_its_saved_output() -> Result<()> {
         let dir = tempfile::TempDir::new()?;
         std::fs::write(dir.path().join("raw"), RAW)?;
-        let mut store = SqliteStore::open(&dir.path().join("l.db"))?;
+        let config = Config::from_lookup(|key| {
+            (key == "PIZZA_DELIVERY_DATA_DIR").then(|| dir.path().to_string_lossy().into_owned())
+        })?;
+        let ledger = config.db_path();
+        let mut store = SqliteStore::open(&ledger)?;
         let job = JobId::new("J1");
         store.enqueue_job(NewJob {
             id: job.clone(),
@@ -224,6 +243,24 @@ mod tests {
             actor: Actor::Daemon,
             payload: EventPayload::JobCompleted {},
         })?;
+        let original = store.read_timeline(&job)?;
+        let listener = std::os::unix::net::UnixListener::bind(&config.socket_path)?;
+        let daemon = std::thread::spawn(move || -> Result<()> {
+            use std::io::{BufRead, BufReader, Write};
+
+            let (mut socket, _) = listener.accept()?;
+            let mut request = String::new();
+            BufReader::new(&socket).read_line(&mut request)?;
+            assert!(matches!(serde_json::from_str(&request)?, Request::Version));
+            writeln!(socket, "null")?;
+            Ok(())
+        });
+        let refused =
+            run(&config, &ledger, dir.path()).expect_err("old daemon must prevent backfill");
+        daemon.join().expect("mock daemon handles version probe")?;
+        assert!(refused.to_string().contains("upgrade and restart"));
+        assert_eq!(store.read_timeline(&job)?, original);
+
         let routing = RoutingConfig::builtin("claude");
         let mut run = || backfill(&mut store, dir.path(), &routing, 1, &|| "F1".to_owned());
 

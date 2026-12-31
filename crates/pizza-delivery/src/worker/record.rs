@@ -35,6 +35,8 @@ impl Worker<'_> {
                 actual_wall_ms,
                 unknown_token_runs: spend.tokens.unknown_runs,
                 unknown_cost_runs: spend.cost_microusd.unknown_runs,
+                estimated_token_runs: spend.tokens.estimated_runs,
+                estimated_cost_runs: spend.cost_microusd.estimated_runs,
             },
         )?;
         let events = self.with_store(|s| s.read_timeline(job))?;

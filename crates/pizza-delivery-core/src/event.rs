@@ -231,6 +231,10 @@ pub enum EventPayload {
         /// The same for runs whose cost is unknown.
         #[serde(default)]
         unknown_cost_runs: u32,
+        #[serde(default)]
+        estimated_token_runs: u32,
+        #[serde(default)]
+        estimated_cost_runs: u32,
     },
     WriteBack {
         store: String,

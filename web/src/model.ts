@@ -205,27 +205,29 @@ export function formatCost(microusd: number | null): string {
   return microusd === null ? "-" : `$${(microusd / 1_000_000).toFixed(4)}`;
 }
 
-/** A sum over runs, never shown as the whole when some runs are missing from it. The CLI words it the same way. */
+/** Read a spend total with the same qualifiers as the CLI. */
 export function formatTotal(total: Total, show: (n: number) => string): string {
-  const { known, unknown_runs: n } = total;
-  if (known === null) return n === 0 ? "-" : "unknown";
-  return n === 0 ? show(known) : `at least ${show(known)}, ${n} ${n === 1 ? "run" : "runs"} unknown`;
+  const { known, unknown_runs: unknown, estimated_runs: estimated = 0 } = total;
+  if (known === null) return unknown === 0 ? "-" : "unknown";
+  const text = `${unknown > 0 ? "at least " : ""}${show(known)}`;
+  const qualifier = (count: number, quality: string) =>
+    count > 0 ? `, ${count} ${count === 1 ? "run" : "runs"} ${quality}` : "";
+  return text + qualifier(unknown, "unknown") + qualifier(estimated, "estimated");
 }
 
-/** A stage row's cost. A run that finished without one is unknown, not merely empty. */
-export function stageCost(row: Pick<StageRow, "finished" | "costMicrousd">): string {
-  return row.finished && row.costMicrousd === null ? "unknown" : formatCost(row.costMicrousd);
+export function stageCost(row: Pick<StageRow, "finished" | "estimated" | "costMicrousd">): string {
+  if (row.costMicrousd === null) return row.finished ? "unknown" : "-";
+  return formatCost(row.costMicrousd) + (row.estimated ? " (estimated)" : "");
 }
 
-export function stageTokens(row: Pick<StageRow, "finished" | "inputTokens" | "outputTokens">): string {
-  return row.finished && row.inputTokens === null && row.outputTokens === null
-    ? "unknown"
-    : formatTokens(row.inputTokens, row.outputTokens);
+export function stageTokens(row: Pick<StageRow, "finished" | "estimated" | "inputTokens" | "outputTokens">): string {
+  const text = formatTokens(row.inputTokens, row.outputTokens, row.finished ? "unknown" : "-");
+  return text + (row.estimated ? " (estimated)" : "");
 }
 
-export function formatTokens(input: number | null, output: number | null): string {
-  if (input === null && output === null) return "-";
-  const n = (v: number | null) => (v === null ? "-" : v.toLocaleString("en-US"));
+export function formatTokens(input: number | null, output: number | null, missing = "-"): string {
+  if (input === null && output === null) return missing;
+  const n = (v: number | null) => (v === null ? missing : v.toLocaleString("en-US"));
   return `${n(input)} in / ${n(output)} out`;
 }
 
@@ -239,18 +241,21 @@ export type StageRow = {
   live: boolean;
   /** Whether the latest run reported back, so that a missing count is unknown. */
   finished: boolean;
+  estimated: boolean;
   inputTokens: number | null;
   outputTokens: number | null;
   costMicrousd: number | null;
 };
 
 export function stageRows(detail: JobDetailView, nowMs: number): StageRow[] {
+  const newestFirst = [...detail.events].reverse();
   return detail.stages.map((s) => {
-    const live = s.state === "running";
-    const started = [...detail.events]
-      .reverse()
-      .find((e) => e.kind === "stage-started" && e.stage_id === s.id);
-    const u = live ? null : s.usage;
+    const live = s.state === "running" && detail.job.state === "running";
+    const started = newestFirst.find((e) => e.kind === "stage-started" && e.stage_id === s.id);
+    const latestRun = newestFirst.find((e) => e.stage_id === s.id &&
+      (e.kind === "agent-invoked" || e.kind === "agent-finished"));
+    const interrupted = !live && latestRun?.kind === "agent-invoked";
+    const u = live || interrupted ? null : s.usage;
     return {
       id: s.id,
       name: s.name,
@@ -259,7 +264,8 @@ export function stageRows(detail: JobDetailView, nowMs: number): StageRow[] {
       agent: u?.agent ?? null,
       wallMs: live ? (started ? Math.max(nowMs - started.ts_ms, 0) : null) : (u?.wall_ms ?? null),
       live,
-      finished: u !== null,
+      finished: u !== null || interrupted,
+      estimated: u?.quality === "estimated",
       inputTokens: u?.input_tokens ?? null,
       outputTokens: u?.output_tokens ?? null,
       costMicrousd: u?.cost_microusd ?? null,
@@ -290,7 +296,7 @@ export function jobSummary(detail: JobDetailView, nowMs: number): JobSummary {
     wallMs: total(rows.map((r) => r.wallMs)),
     // Counted by the daemon over every run, not only each stage's latest.
     // A view cached from an older daemon has no spend.
-    cost: detail.spend?.cost_microusd ?? { known: null, unknown_runs: 0 },
+    cost: detail.spend?.cost_microusd ?? { known: null, unknown_runs: 0, estimated_runs: 0 },
     models: [...new Set(rows.flatMap((r) => (r.model ? [r.model] : [])))].sort(),
   };
 }

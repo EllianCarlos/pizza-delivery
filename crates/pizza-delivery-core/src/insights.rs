@@ -284,8 +284,11 @@ pub fn aggregate(events: &[Event]) -> Insights {
             })
             .unwrap_or_else(|| UNKNOWN.to_owned());
         let acc = stats.entry((name, agent)).or_default();
-        acc.tokens.add(run.usage().and_then(Usage::total_tokens));
-        acc.cost.add(run.usage().and_then(|u| u.cost_microusd));
+        let quality = run.quality();
+        acc.tokens
+            .add(run.usage().and_then(Usage::total_tokens), quality);
+        acc.cost
+            .add(run.usage().and_then(|u| u.cost_microusd), quality);
     }
 
     let stages = stats
@@ -662,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_with_unknown_runs_is_listed_as_a_minimum() {
+    fn a_row_with_unknown_and_estimated_runs_qualifies_both() {
         let run = |seq: u64, stage: &str, payload| Event {
             id: format!("E{seq}"),
             job_id: JobId::new("j1"),
@@ -678,6 +681,7 @@ mod tests {
                 input_tokens: cost,
                 output_tokens: cost,
                 cost_microusd: cost,
+                quality: crate::usage::UsageQuality::Estimated,
                 ..Usage::default()
             },
         };
@@ -689,8 +693,14 @@ mod tests {
 
         let text = render_insights(&aggregate(&events), false);
 
-        assert!(text.contains("at least 2400000, 2 runs unknown"), "{text}");
-        assert!(text.contains("at least $1.2000, 2 runs unknown"), "{text}");
+        assert!(
+            text.contains("at least 2400000, 2 runs unknown, 1 run estimated"),
+            "{text}"
+        );
+        assert!(
+            text.contains("at least $1.2000, 2 runs unknown, 1 run estimated"),
+            "{text}"
+        );
     }
 
     #[test]

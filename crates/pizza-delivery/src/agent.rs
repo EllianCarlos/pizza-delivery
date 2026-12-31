@@ -38,6 +38,33 @@ pub trait Agent: Send + Sync {
     fn run(&self, invocation: &Invocation, on_spawn: &mut dyn FnMut(u32)) -> Result<AgentOutput>;
 }
 
+/// Records a run once its process starts, or once an in-process agent returns.
+pub fn run_recorded(
+    agent: &dyn Agent,
+    invocation: &Invocation,
+    mut on_spawn: impl FnMut(u32),
+    mut record_start: impl FnMut() -> Result<()>,
+) -> Result<(Result<AgentOutput>, bool)> {
+    let mut recorded = None;
+    let output = agent.run(invocation, &mut |pid| {
+        on_spawn(pid);
+        let result = record_start();
+        if result.is_err() {
+            kill_group(pid);
+        }
+        recorded = Some(result);
+    });
+    if let Some(result) = recorded {
+        result?;
+        Ok((output, true))
+    } else if output.is_ok() {
+        record_start()?;
+        Ok((output, true))
+    } else {
+        Ok((output, false))
+    }
+}
+
 pub struct CliAgent {
     kind: AdapterKind,
     command: PathBuf,

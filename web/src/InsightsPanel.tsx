@@ -6,7 +6,7 @@ import Table from "@cloudscape-design/components/table";
 import type { Api } from "./api";
 import { usePolled } from "./hooks";
 import { formatTotal } from "./model";
-import { causeLabel, dollars, percent, seconds } from "./insights";
+import { causeLabel, dollars, percent, seconds, type StageStat } from "./insights";
 
 const NONE = <Box color="text-status-inactive">None</Box>;
 
@@ -50,21 +50,7 @@ export function InsightsPanel({ api }: { api: Api }) {
           { id: "no-issue", header: "No issue", cell: (j) => j.no_issue },
         ]}
       />
-      <Table
-        header={<Header>Stage duration and cost</Header>}
-        items={data.stages}
-        trackBy={(s) => `${s.stage}/${s.agent}`}
-        empty={NONE}
-        columnDefinitions={[
-          { id: "stage", header: "Stage", cell: (s) => s.stage },
-          { id: "agent", header: "Agent", cell: (s) => s.agent },
-          { id: "runs", header: "Runs", cell: (s) => s.runs },
-          { id: "avg", header: "Average", cell: (s) => seconds(s.avg_ms) },
-          { id: "max", header: "Longest", cell: (s) => seconds(s.max_ms) },
-          { id: "tokens", header: "Tokens", cell: (s) => formatTotal(s.tokens, String) },
-          { id: "cost", header: "Cost", cell: (s) => formatTotal(s.cost_microusd, dollars) },
-        ]}
-      />
+      <StageStatsTable stages={data.stages} />
       <Table
         header={<Header>Lease expiries per daemon run</Header>}
         items={data.lease_expiries}
@@ -93,5 +79,25 @@ export function InsightsPanel({ api }: { api: Api }) {
         ]}
       />
     </SpaceBetween>
+  );
+}
+
+export function StageStatsTable({ stages }: { stages: StageStat[] }) {
+  return (
+    <Table
+      header={<Header>Stage duration and cost</Header>}
+      items={stages}
+      trackBy={(s) => `${s.stage}/${s.agent}`}
+      empty={NONE}
+      columnDefinitions={[
+        { id: "stage", header: "Stage", cell: (s) => s.stage },
+        { id: "agent", header: "Agent", cell: (s) => s.agent },
+        { id: "runs", header: "Runs", cell: (s) => s.runs },
+        { id: "avg", header: "Average", cell: (s) => seconds(s.avg_ms) },
+        { id: "max", header: "Longest", cell: (s) => seconds(s.max_ms) },
+        { id: "tokens", header: "Tokens", cell: (s) => formatTotal(s.tokens, String) },
+        { id: "cost", header: "Cost", cell: (s) => formatTotal(s.cost_microusd, dollars) },
+      ]}
+    />
   );
 }

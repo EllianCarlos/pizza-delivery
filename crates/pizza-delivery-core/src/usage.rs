@@ -99,38 +99,61 @@ pub struct Total {
     /// The sum of the known parts. None when no part is known.
     pub known: Option<u64>,
     pub unknown_runs: u32,
+    #[serde(default)]
+    pub estimated_runs: u32,
 }
 
 impl Total {
-    pub fn add(&mut self, part: Option<u64>) {
+    pub fn add(&mut self, part: Option<u64>, quality: UsageQuality) {
         match part {
-            Some(n) => self.known = Some(self.known.unwrap_or(0).saturating_add(n)),
+            Some(n) => {
+                self.known = Some(self.known.unwrap_or(0).saturating_add(n));
+                self.estimated_runs += u32::from(quality == UsageQuality::Estimated);
+            }
             None => self.unknown_runs += 1,
         }
     }
 
-    /// The sum as people read it: whole, "at least" the known part, "unknown",
-    /// or "-" when nothing ran.
+    /// The sum as people read it, with counts for missing and estimated runs.
     pub fn text(&self, show: impl Fn(u64) -> String) -> String {
-        match (self.known, self.unknown_runs) {
-            (None, 0) => "-".to_owned(),
-            (None, _) => "unknown".to_owned(),
-            (Some(n), 0) => show(n),
-            (Some(n), 1) => format!("at least {}, 1 run unknown", show(n)),
-            (Some(n), runs) => format!("at least {}, {runs} runs unknown", show(n)),
+        let Some(known) = self.known else {
+            return if self.unknown_runs == 0 {
+                "-"
+            } else {
+                "unknown"
+            }
+            .to_owned();
+        };
+        let mut text = show(known);
+        if self.unknown_runs > 0 {
+            text.insert_str(0, "at least ");
         }
+        for (count, quality) in [
+            (self.unknown_runs, "unknown"),
+            (self.estimated_runs, "estimated"),
+        ] {
+            if count > 0 {
+                let noun = if count == 1 { "run" } else { "runs" };
+                text.push_str(&format!(", {count} {noun} {quality}"));
+            }
+        }
+        text
     }
 }
 
-/// One agent run as the ledger has it. A run that never reported back, because
-/// it was killed or is still going, has no `finished` event.
+/// One ended agent run. Its finish event can be missing after an interruption.
 #[derive(Debug, Clone, Copy)]
 pub struct Run<'a> {
     pub invoked: Option<&'a Event>,
     pub finished: Option<&'a Event>,
+    ended: bool,
 }
 
 impl<'a> Run<'a> {
+    pub fn quality(&self) -> UsageQuality {
+        self.usage().map(|usage| usage.quality).unwrap_or_default()
+    }
+
     pub fn usage(&self) -> Option<&'a Usage> {
         match &self.finished?.payload {
             EventPayload::AgentFinished { usage } => Some(usage),
@@ -139,32 +162,62 @@ impl<'a> Run<'a> {
     }
 }
 
-/// Every run in `events`, which are in the order they happened within each job.
+/// Runs that have ended, in ledger order. Pending invocations have no final
+/// usage yet and are omitted until the run or its enclosing claim ends.
 pub fn runs(events: &[Event]) -> Vec<Run<'_>> {
     let mut out: Vec<Run<'_>> = vec![];
-    // the run of a job and stage that has not finished yet
     let mut open: HashMap<(&str, Option<&str>), usize> = HashMap::new();
     for e in events {
         let key = (e.job_id.as_str(), e.stage_id.as_deref());
         match &e.payload {
             EventPayload::AgentInvoked { .. } => {
-                open.insert(key, out.len());
+                if let Some(i) = open.insert(key, out.len()) {
+                    out[i].ended = true;
+                }
                 out.push(Run {
                     invoked: Some(e),
                     finished: None,
+                    ended: false,
                 });
             }
             EventPayload::AgentFinished { .. } => match open.remove(&key) {
-                Some(i) => out[i].finished = Some(e),
+                Some(i) => {
+                    out[i].finished = Some(e);
+                    out[i].ended = true;
+                }
                 None => out.push(Run {
                     invoked: None,
                     finished: Some(e),
+                    ended: true,
                 }),
             },
+            EventPayload::StageClaimed { .. }
+            | EventPayload::StageSucceeded { .. }
+            | EventPayload::StageFailed { .. }
+            | EventPayload::StageRetried { .. }
+            | EventPayload::LeaseExpired { .. }
+            | EventPayload::LeaseReleased { .. } => {
+                if let Some(i) = open.remove(&key) {
+                    out[i].ended = true;
+                }
+            }
+            EventPayload::JobCompleted { .. }
+            | EventPayload::JobCancelled { .. }
+            | EventPayload::JobFailed { .. }
+            | EventPayload::JobParked { .. }
+            | EventPayload::JobNeedsHuman { .. } => {
+                open.retain(|(job, _), i| {
+                    if *job != key.0 {
+                        return true;
+                    }
+                    out[*i].ended = true;
+                    false
+                });
+            }
             _ => {}
         }
     }
-    out
+    out.into_iter().filter(|run| run.ended).collect()
 }
 
 /// What all the runs of a job spent.
@@ -180,8 +233,13 @@ pub fn job_spend(events: &[Event]) -> Spend {
     let mut spend = Spend::default();
     for run in runs(&events) {
         let usage = run.usage();
-        spend.tokens.add(usage.and_then(Usage::total_tokens));
-        spend.cost_microusd.add(usage.and_then(|u| u.cost_microusd));
+        let quality = run.quality();
+        spend
+            .tokens
+            .add(usage.and_then(Usage::total_tokens), quality);
+        spend
+            .cost_microusd
+            .add(usage.and_then(|u| u.cost_microusd), quality);
     }
     spend
 }
@@ -239,6 +297,7 @@ mod tests {
             invoked(),
             finished(None),
             invoked(),
+            EventPayload::JobCancelled {},
         ]));
 
         assert_eq!(

@@ -383,6 +383,7 @@ mod tests {
     use super::*;
     use crate::id::JobId;
     use crate::triage::{PlannedStage, Resolution, Template, Triage};
+    use crate::usage::Usage;
 
     fn job(id: &str, state: JobState) -> JobView {
         JobView {
@@ -437,6 +438,38 @@ mod tests {
                 wall_ms: tokens * 10,
             }],
         }
+    }
+
+    #[test]
+    fn job_detail_shows_known_cost_without_counting_an_active_run_as_unknown() {
+        let payloads = [
+            EventPayload::AgentFinished {
+                usage: Usage {
+                    cost_microusd: Some(500_000),
+                    ..Usage::default()
+                },
+            },
+            EventPayload::AgentInvoked {
+                agent: "opencode".to_owned(),
+                template: "implement".to_owned(),
+                version: 1,
+                prompt_sha256: String::new(),
+            },
+        ];
+        let mut timeline: Vec<_> = payloads
+            .into_iter()
+            .enumerate()
+            .map(|(i, payload)| (i as u64, event(i as u64, payload)))
+            .collect();
+        let detail = job_detail(job("j1", JobState::Running), &timeline, &[]);
+        assert_eq!(detail.spend.cost_microusd.text(|n| n.to_string()), "500000");
+
+        timeline.push((2, event(2, EventPayload::JobCancelled {})));
+        let detail = job_detail(job("j1", JobState::Cancelled), &timeline, &[]);
+        assert_eq!(
+            detail.spend.cost_microusd.text(|n| n.to_string()),
+            "at least 500000, 1 run unknown"
+        );
     }
 
     #[test]

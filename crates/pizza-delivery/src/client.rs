@@ -61,8 +61,31 @@ fn stream(config: &Config, start: Start) -> Result<UnixStream, ClientError> {
 }
 
 pub fn send(config: &Config, request: &Request, start: Start) -> Result<Response, ClientError> {
+    exchange(stream(config, start)?, request)
+}
+
+pub fn send_to_running(
+    config: &Config,
+    request: &Request,
+    timeout: Duration,
+) -> Result<Response, ClientError> {
+    use std::io::ErrorKind;
+
+    let socket = connect(config).map_err(|error| match error.kind() {
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+            ClientError::Unreachable(config.socket_path.display().to_string())
+        }
+        _ => ClientError::Protocol(error.to_string()),
+    })?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| socket.set_write_timeout(Some(timeout)))
+        .map_err(|e| ClientError::Protocol(e.to_string()))?;
+    exchange(socket, request)
+}
+
+fn exchange(mut s: UnixStream, request: &Request) -> Result<Response, ClientError> {
     let protocol = |e: &dyn std::fmt::Display| ClientError::Protocol(e.to_string());
-    let mut s = stream(config, start)?;
     let body = serde_json::to_string(request).map_err(|e| protocol(&e))?;
     writeln!(s, "{body}").map_err(|e| protocol(&e))?;
     let mut line = String::new();

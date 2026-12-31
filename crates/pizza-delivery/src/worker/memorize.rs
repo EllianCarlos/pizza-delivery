@@ -214,16 +214,6 @@ impl Worker<'_> {
             let Some((kind, agent)) = self.fleet.get(&candidate.agent) else {
                 continue;
             };
-            self.append(
-                job,
-                None,
-                EventPayload::AgentInvoked {
-                    agent: candidate.agent.clone(),
-                    template: "memorize".to_owned(),
-                    version: 1,
-                    prompt_sha256: sha256_hex(text.as_bytes()),
-                },
-            )?;
             let invocation = Invocation {
                 prompt: text.clone(),
                 model: candidate.model.clone(),
@@ -240,22 +230,47 @@ impl Worker<'_> {
                 max_cost_usd: None,
             };
             let started = self.env.now_ms();
-            if let Ok(output) = agent.run(&invocation, &mut |_| {}) {
-                let mut usage = classify(
-                    kind,
-                    &RawRun {
-                        exit_code: output.exit_code,
-                        stdout: &output.stdout,
-                        stderr: &output.stderr,
-                        timed_out: output.timed_out,
-                    },
-                    None,
-                )
-                .usage;
-                usage.wall_ms = u64::try_from(self.env.now_ms() - started).ok();
-                usage.model = usage.model.or_else(|| candidate.model.clone());
-                usage.agent = Some(candidate.agent.clone());
-                self.append(job, None, EventPayload::AgentFinished { usage })?;
+            let (output, spawned) = crate::agent::run_recorded(
+                agent,
+                &invocation,
+                |_| {},
+                || {
+                    self.append(
+                        job,
+                        None,
+                        EventPayload::AgentInvoked {
+                            agent: candidate.agent.clone(),
+                            template: "memorize".to_owned(),
+                            version: 1,
+                            prompt_sha256: sha256_hex(text.as_bytes()),
+                        },
+                    )
+                },
+            )?;
+            if !spawned {
+                continue;
+            }
+            let mut usage = output.as_ref().map_or_else(
+                |_| pizza_delivery_core::Usage::default(),
+                |output| {
+                    classify(
+                        kind,
+                        &RawRun {
+                            exit_code: output.exit_code,
+                            stdout: &output.stdout,
+                            stderr: &output.stderr,
+                            timed_out: output.timed_out,
+                        },
+                        None,
+                    )
+                    .usage
+                },
+            );
+            usage.wall_ms = u64::try_from(self.env.now_ms() - started).ok();
+            usage.model = usage.model.or_else(|| candidate.model.clone());
+            usage.agent = Some(candidate.agent.clone());
+            self.append(job, None, EventPayload::AgentFinished { usage })?;
+            if output.is_ok() {
                 ran = true;
                 break;
             }
