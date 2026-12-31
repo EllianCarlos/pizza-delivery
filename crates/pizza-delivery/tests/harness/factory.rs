@@ -14,6 +14,7 @@ use super::{Harness, LedgerRow, TestResult, VALID_HANDOFF_AGENT};
 pub struct Scenario {
     pub prompt: &'static str,
     pub base_files: &'static [(&'static str, &'static str)],
+    pub protected_paths: &'static [&'static str],
     /// Shell run by the implementing agent in the job's worktree.
     pub implement: &'static str,
     /// Extra environment for the daemon.
@@ -27,6 +28,7 @@ impl Default for Scenario {
         Self {
             prompt: "add a greeting file",
             base_files: &[],
+            protected_paths: &[],
             implement: "echo hello > greeting.txt\n\
                         git add greeting.txt\n\
                         git -c user.name=agent -c user.email=a@a commit -q -m 'add greeting'",
@@ -59,6 +61,17 @@ impl Scenario {
             harness = harness.with_env(key, value);
         }
         let repo = harness.repo()?;
+        if !self.protected_paths.is_empty() {
+            let data = harness.data_dir();
+            fs::create_dir_all(&data)?;
+            fs::write(
+                data.join("trust.json"),
+                serde_json::json!({
+                    "repos": { repo.to_string_lossy(): { "protected_paths": self.protected_paths } }
+                })
+                .to_string(),
+            )?;
+        }
         if !self.base_files.is_empty() {
             for (name, contents) in self.base_files {
                 let path = repo.join(name);

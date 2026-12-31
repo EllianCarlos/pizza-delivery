@@ -197,3 +197,50 @@ fn shipping_lists_build_package_and_agent_instruction_files() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn an_unprotected_workflow_change_can_merge() -> TestResult {
+    let run = Scenario {
+        prompt: "add the CI workflow and update the documentation",
+        protected_paths: &["docs/private"],
+        implement: "mkdir -p .github/workflows docs/private-notes && \
+                    echo 'name: ci' > .github/workflows/ci.yml && \
+                    echo 'notes' > docs/private-notes/readme.md && \
+                    git add .github/workflows/ci.yml docs/private-notes/readme.md && \
+                    git commit -qm 'Add workflow and notes'",
+        ..Scenario::default()
+    }
+    .run()?;
+
+    assert_eq!(run.state, "completed");
+    assert!(run.gh_calls()?.contains(&"pr merge".to_owned()));
+    assert_eq!(
+        run.remote_git(&["show", "main:.github/workflows/ci.yml"])?,
+        "name: ci"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_change_under_an_owner_protected_path_is_left_open() -> TestResult {
+    let run = Scenario {
+        prompt: "update the policy file",
+        base_files: &[("policy/merge.txt", "Protected policy")],
+        protected_paths: &["./policy/"],
+        implement: "echo 'new rule' >> policy/merge.txt && git commit -qam 'Update policy'",
+        ..Scenario::default()
+    }
+    .run()?;
+
+    assert_eq!(run.state, "completed");
+    assert!(!run.gh_calls()?.contains(&"pr ready".to_owned()));
+    assert!(!run.gh_calls()?.contains(&"pr merge".to_owned()));
+    assert!(run.event("pr-not-merged")?.payload["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("policy/merge.txt")));
+    assert_eq!(
+        run.remote_git(&["show", "main:policy/merge.txt"])?,
+        "Protected policy"
+    );
+    Ok(())
+}

@@ -6,6 +6,7 @@ pub const SENSITIVE_LABEL: &str = "infra-change";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffPolicy {
     pub sensitive: Vec<String>,
+    pub protected: Vec<String>,
 }
 
 fn is_sensitive(path: &str) -> bool {
@@ -69,8 +70,32 @@ fn is_sensitive(path: &str) -> bool {
 
 impl DiffPolicy {
     pub fn evaluate(files: &[String]) -> Self {
+        Self::with_protected_paths(files, &[])
+    }
+
+    pub fn with_protected_paths(files: &[String], protected_paths: &[String]) -> Self {
+        let mut sensitive = Vec::new();
+        let mut protected = Vec::new();
+        for file in files {
+            let path = file.trim_start_matches("./");
+            let is_protected = protected_paths.iter().any(|entry| {
+                let entry = entry.trim_start_matches("./").trim_end_matches('/');
+                !entry.is_empty()
+                    && (path == entry
+                        || path
+                            .strip_prefix(entry)
+                            .is_some_and(|rest| rest.starts_with('/')))
+            });
+            if is_protected {
+                protected.push(file.clone());
+            }
+            if is_protected || is_sensitive(path) {
+                sensitive.push(file.clone());
+            }
+        }
         Self {
-            sensitive: files.iter().filter(|f| is_sensitive(f)).cloned().collect(),
+            sensitive,
+            protected,
         }
     }
 
@@ -105,7 +130,9 @@ impl DiffPolicy {
             confidence: None,
             alternatives: vec![],
             evidence: None,
-            impact: Some("pushed as a labelled draft pull request for review".to_owned()),
+            impact: Some(
+                "listed on the pull request and recorded with the merge decision".to_owned(),
+            ),
         })
     }
 }

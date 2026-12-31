@@ -57,15 +57,17 @@ fn a_reviewed_clean_job_has_its_pr_merged_and_the_ledger_says_so() -> Result<()>
 }
 
 #[test]
-fn infrastructure_changes_stay_a_draft_and_are_not_merged() -> Result<()> {
+fn infrastructure_changes_with_approved_review_can_merge() -> Result<()> {
     let rig = reviewed_rig()?;
     *acquire(&rig.git.files, "files")? = vec![".github/workflows/ci.yml".to_owned()];
 
     run_reviewed(&rig)?;
 
-    assert!(acquire(&rig.git.merges, "merges")?.is_empty());
+    assert_eq!(
+        *acquire(&rig.git.merges, "merges")?,
+        vec![PR_URL.to_owned()]
+    );
     assert_eq!(acquire(&rig.git.ready_checks, "ready_checks")?.len(), 1);
-    assert!(not_merged_reason(&rig)?.contains(".github/workflows/ci.yml"));
     assert_eq!(rig.job_state()?, JobState::Completed);
     Ok(())
 }

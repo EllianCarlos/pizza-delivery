@@ -104,10 +104,10 @@ impl Worker<'_> {
         if !self.config.auto_merge {
             return Err("auto-merge is disabled".to_owned());
         }
-        if policy.is_sensitive() {
+        if !policy.protected.is_empty() {
             return Err(format!(
-                "diff policy: infrastructure files changed ({}); left as a labelled draft",
-                policy.sensitive.join(", ")
+                "diff policy: owner-protected paths changed ({})",
+                policy.protected.join(", ")
             ));
         }
         self.review_passed(events)?;
@@ -309,7 +309,9 @@ impl Worker<'_> {
             self.report(job, events)?;
             return Ok(Ok(Delivery::Done));
         }
-        let policy = DiffPolicy::evaluate(&files);
+        let trust = self.config.trust.repos.get(repo.to_string_lossy().as_ref());
+        let protected_paths = trust.map_or(&[][..], |t| t.protected_paths.as_slice());
+        let policy = DiffPolicy::with_protected_paths(&files, protected_paths);
         if let Some(risk) = policy.risk() {
             let event = NewEvent {
                 id: self.env.new_ulid(),
@@ -329,11 +331,7 @@ impl Worker<'_> {
             };
             self.write(event)?;
         }
-        let remote = self
-            .config
-            .trust
-            .repos
-            .get(repo.to_string_lossy().as_ref())
+        let remote = trust
             .and_then(|t| t.push_remote.clone())
             .unwrap_or_else(|| "origin".to_owned());
         let audit = |pushed_ref: Option<String>, pr_url: Option<String>| {
