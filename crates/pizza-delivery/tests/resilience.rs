@@ -252,12 +252,12 @@ fn cancel_terminates_the_running_stage_and_keeps_the_worktree() -> TestResult {
     let script = "#!/bin/sh\necho \"$$\" > pid.txt\nsleep 120\n";
     let h = Harness::with_agent(script)?.with_env("PIZZA_DELIVERY_KILL_GRACE_MS", "200");
     let id = h.submit_in_repo("long job")?;
+    // The file exists before its line is written; wait for the whole line.
+    let pid_file = worktree(&h, &id).join("pid.txt");
     wait_until("the agent to start", 15, || {
-        Ok(worktree(&h, &id).join("pid.txt").exists())
+        Ok(fs::read_to_string(&pid_file).is_ok_and(|s| s.ends_with('\n')))
     })?;
-    let pid = fs::read_to_string(worktree(&h, &id).join("pid.txt"))?
-        .trim()
-        .to_owned();
+    let pid = fs::read_to_string(&pid_file)?.trim().to_owned();
 
     let cancel = h.run(&["cancel", &id])?;
     assert_eq!(cancel.code, 0, "{}", cancel.stderr);
