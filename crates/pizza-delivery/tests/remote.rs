@@ -332,3 +332,45 @@ fn a_remote_dismiss_is_ledgered_against_the_affected_job_as_the_remote_human() -
     assert_eq!(action.payload["cf_ray"], RAY.1);
     Ok(())
 }
+
+#[test]
+fn the_configured_remote_host_is_the_only_outside_name_accepted() -> TestResult {
+    let signer = Signer::one();
+    let certs = CertsServer::start(&[("k1", &signer)])?;
+    let h = remote(&certs)?.with_env("PIZZA_DELIVERY_REMOTE_HOST", "pizza.example.com");
+    let token = signer.sign("k1", &claims(OWNER));
+    let ask = |host: &str| {
+        let headers = [("Host", host), RAY, (ASSERTION, token.as_str())];
+        h.exchange("GET", "/api/jobs", &headers, "")
+    };
+
+    for host in ["pizza.example.com", "Pizza.Example.COM:443", "localhost"] {
+        assert_eq!(ask(host)?.0, 200, "{host}");
+    }
+    for host in ["evil.example", "pizza.example.com.evil.example"] {
+        assert_eq!(ask(host)?.0, 403, "{host}");
+    }
+    let public = ("Host", "pizza.example.com");
+    let (status, _) = h.exchange("GET", "/api/jobs", &[public], "")?;
+    assert_eq!(status, 403, "the public name needs a verified assertion");
+    let (status, _) = h.exchange("GET", "/api/jobs", &[public, RAY], "")?;
+    assert_eq!(status, 401);
+    Ok(())
+}
+
+#[test]
+fn without_a_configured_remote_host_only_verified_requests_may_use_another_name() -> TestResult {
+    let signer = Signer::one();
+    let certs = CertsServer::start(&[("k1", &signer)])?;
+    let h = remote(&certs)?;
+    let token = signer.sign("k1", &claims(OWNER));
+    let public = ("Host", "pizza.example.com");
+
+    let headers = [public, RAY, (ASSERTION, token.as_str())];
+    assert_eq!(h.exchange("GET", "/api/jobs", &headers, "")?.0, 200);
+    assert_eq!(h.exchange("GET", "/api/jobs", &[public], "")?.0, 403);
+    assert_eq!(h.exchange("GET", "/api/jobs", &[public, RAY], "")?.0, 401);
+    let unnamed = [RAY, (ASSERTION, token.as_str())];
+    assert_eq!(h.exchange("GET", "/api/jobs", &unnamed, "")?.0, 403);
+    Ok(())
+}

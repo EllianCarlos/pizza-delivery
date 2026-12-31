@@ -510,3 +510,90 @@ fn job_detail_lists_the_pull_requests_the_ledger_recorded() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn unknown_hosts_are_refused_on_every_route() -> TestResult {
+    let h = harness()?;
+    let routes = [
+        ("GET", "/"),
+        ("GET", "/app.js"),
+        ("GET", "/sw.js"),
+        ("GET", "/api/jobs"),
+        ("GET", "/api/board"),
+        ("GET", "/api/events"),
+        ("GET", "/api/stream"),
+        ("GET", "/api/inbox"),
+        ("GET", "/api/push/key"),
+        ("POST", "/api/jobs"),
+        ("POST", "/api/dry-run"),
+        ("POST", "/api/inbox/reply"),
+        ("DELETE", "/api/push/subscribe"),
+        ("OPTIONS", "/api/jobs"),
+    ];
+    for (method, path) in routes {
+        let (status, body) = h.exchange(
+            method,
+            path,
+            &[("Host", "evil.example")],
+            r#"{"prompt":"do a thing"}"#,
+        )?;
+        assert_eq!(status, 403, "{method} {path}: {body}");
+        assert!(body.contains("unknown host"), "{method} {path}: {body}");
+    }
+    assert_eq!(h.get("/api/jobs")?["jobs"], serde_json::json!([]));
+    Ok(())
+}
+
+#[test]
+fn loopback_hosts_are_accepted_with_or_without_a_port() -> TestResult {
+    let h = harness()?;
+    let port = h.http_port();
+    let hosts = [
+        "localhost".to_owned(),
+        format!("LocalHost:{port}"),
+        "localhost:9000".to_owned(),
+        "127.0.0.1".to_owned(),
+        format!("127.0.0.1:{port}"),
+        "[::1]".to_owned(),
+        format!("[::1]:{port}"),
+    ];
+    for host in &hosts {
+        let (status, body) = h.exchange("GET", "/api/jobs", &[("Host", host)], "")?;
+        assert_eq!(status, 200, "{host}: {body}");
+    }
+    let (status, _) = h.exchange("GET", "/", &[("HOST", "localhost")], "")?;
+    assert_eq!(status, 200);
+    Ok(())
+}
+
+#[test]
+fn a_missing_repeated_or_lookalike_host_is_refused() -> TestResult {
+    let h = harness()?;
+    let (status, body) = h.exchange("GET", "/api/jobs", &[], "")?;
+    assert_eq!(status, 403, "no host: {body}");
+    for second in ["localhost", "evil.example"] {
+        let twice = [("Host", "localhost"), ("host", second)];
+        let (status, body) = h.exchange("GET", "/api/jobs", &twice, "")?;
+        assert_eq!(status, 403, "localhost and {second}: {body}");
+    }
+    for host in [
+        "",
+        "localhost.evil.example",
+        "127.0.0.1.evil.example",
+        "evil.example:127",
+        "localhost@evil.example",
+        "localhost, evil.example",
+        "localhost:",
+        "localhost:abc",
+        "localhost:70000",
+        "::1",
+        "[::1]evil.example",
+        "[::2]",
+        "0.0.0.0",
+        "192.168.1.10",
+    ] {
+        let (status, body) = h.exchange("GET", "/api/jobs", &[("Host", host)], "")?;
+        assert_eq!(status, 403, "{host:?}: {body}");
+    }
+    Ok(())
+}
