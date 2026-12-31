@@ -251,6 +251,9 @@ impl Worker<'_> {
         if run.handoff_path.exists() {
             std::fs::remove_file(&run.handoff_path)?;
         }
+        if claimed.name == "review" {
+            self.clear_review(claimed, run)?;
+        }
         let Some(rendered) = self.render_prompt(claimed, run)? else {
             return Ok(Attempt::Settled(Verdict::Fail(format!(
                 "no prompt template for stage '{}'",
