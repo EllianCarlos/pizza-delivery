@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::agents::claude::default_model as default_claude_model;
+pub use crate::agents::AdapterKind;
 use crate::quota::QuotaSnapshot;
 use crate::triage::Template;
 
@@ -16,37 +18,6 @@ pub enum Capability {
     Resume,
     Subagents,
     StructuredQuota,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AdapterKind {
-    Claude,
-    Opencode,
-    Hermes,
-    Agy,
-}
-
-impl AdapterKind {
-    pub fn capabilities(self) -> &'static [Capability] {
-        match self {
-            AdapterKind::Claude => &[
-                Capability::Skills,
-                Capability::Resume,
-                Capability::Subagents,
-                Capability::StructuredQuota,
-            ],
-            // The daemon renders each stage template into one self-contained
-            // prompt, so a CLI that takes a prompt argument can follow it.
-            AdapterKind::Opencode => &[Capability::Skills, Capability::Resume],
-            AdapterKind::Agy => &[Capability::Skills],
-            AdapterKind::Hermes => &[Capability::Resume],
-        }
-    }
-
-    pub fn has(self, needed: &[Capability]) -> bool {
-        needed.iter().all(|c| self.capabilities().contains(c))
-    }
 }
 
 const SKILL_DRIVEN_STAGES: [&str; 6] =
@@ -171,7 +142,7 @@ struct RawConfig {
 /// maps the tier to its own model. The owner file adds agents to these or
 /// defines more under `[aliases.<name>]`.
 fn builtin_aliases() -> BTreeMap<String, BTreeMap<String, String>> {
-    [("fast", "haiku"), ("balanced", "sonnet"), ("deep", "opus")]
+    crate::agents::claude::TIER_ALIASES
         .into_iter()
         .map(|(alias, claude)| {
             (
@@ -388,10 +359,8 @@ fn matching_rule<'a>(
         })
 }
 
-/// The disambiguate stage never runs on agy: agy wrote no handoff on every
-/// earlier attempt at this stage, and the stage is too short to retry there.
 fn refuses(stage: &str, adapter: AdapterKind) -> bool {
-    stage == crate::disambiguate::STAGE && adapter == AdapterKind::Agy
+    adapter.definition().limits.refused_stages.contains(&stage)
 }
 
 pub fn route(
@@ -429,16 +398,6 @@ pub fn route(
         candidates,
         skipped,
     })
-}
-
-/// The model Claude runs a stage on when neither the job nor the routing rule
-/// names one. Without this the CLI falls back to the owner's own default,
-/// which can be Opus. Opus is never chosen here: it needs an explicit pick.
-pub fn default_claude_model(stage: &str) -> &'static str {
-    match stage {
-        "triage" | "memorize" => "haiku",
-        _ => "sonnet",
-    }
 }
 
 /// A job's `model` option: an optional default for every stage plus
@@ -508,9 +467,10 @@ impl RoutingConfig {
     ///   agent's model and leaves the others alone;
     /// - an alias (`fast`, `balanced`, `deep`, or one the owner defines):
     ///   each agent takes its own entry for the alias;
-    /// - a Claude name (`haiku`, `sonnet`, `opus`, `claude-*`): Claude only,
-    ///   since model names are per-provider.
-    pub fn job_model_for(&self, agent: &str, is_claude: bool, name: &str) -> Option<String> {
+    /// - a name the agent's definition recognizes (for Claude `haiku`,
+    ///   `sonnet`, `opus`, `claude-*`): that adapter only, since model names
+    ///   are per-provider.
+    pub fn job_model_for(&self, agent: &str, adapter: AdapterKind, name: &str) -> Option<String> {
         if let Some((pinned, model)) = name.split_once(':') {
             let known = self.agents.contains_key(pinned);
             // `claude-opus-5-5[1m]` style ids carry no agent prefix; only
@@ -522,7 +482,7 @@ impl RoutingConfig {
         if let Some(per_agent) = self.aliases.get(name) {
             return per_agent.get(agent).cloned();
         }
-        (is_claude && crate::triage::is_claude_model(name)).then(|| name.to_owned())
+        (adapter.definition().models.recognizes)(name).then(|| name.to_owned())
     }
 
     /// Whether a job `model` option names a model for at least one agent in
@@ -530,10 +490,9 @@ impl RoutingConfig {
     pub fn job_model_known(&self, name: &str) -> bool {
         JobModelSpec::parse(name).is_ok_and(|spec| {
             spec.names().all(|n| {
-                self.agents.iter().any(|(agent, def)| {
-                    self.job_model_for(agent, def.adapter == AdapterKind::Claude, n)
-                        .is_some()
-                })
+                self.agents
+                    .iter()
+                    .any(|(agent, def)| self.job_model_for(agent, def.adapter, n).is_some())
             })
         })
     }
@@ -550,12 +509,6 @@ impl RoutingConfig {
 /// 5. for Claude, the stage default (never Opus). Other agents stay unset,
 ///    so their CLI picks its own default.
 pub fn resolve_models(config: &RoutingConfig, routed: Routed, inputs: &ModelInputs<'_>) -> Routed {
-    let is_claude = |c: &Candidate| {
-        config
-            .agents
-            .get(&c.agent)
-            .is_some_and(|a| a.adapter == AdapterKind::Claude)
-    };
     // A spec that does not parse was refused at submit; an old job that
     // carries one runs on the routing file's models.
     let spec = inputs
@@ -563,10 +516,11 @@ pub fn resolve_models(config: &RoutingConfig, routed: Routed, inputs: &ModelInpu
         .and_then(|m| JobModelSpec::parse(m).ok())
         .unwrap_or_default();
     let resolve = |c: Candidate| {
-        let claude = is_claude(&c);
+        let adapter = config.agents.get(&c.agent).map(|a| a.adapter);
+        let models = adapter.map(|a| &a.definition().models);
         let model = spec
             .for_stage(inputs.stage)
-            .and_then(|m| config.job_model_for(&c.agent, claude, m))
+            .and_then(|m| config.job_model_for(&c.agent, adapter?, m))
             .or(c.model)
             .or_else(|| {
                 config
@@ -575,8 +529,13 @@ pub fn resolve_models(config: &RoutingConfig, routed: Routed, inputs: &ModelInpu
                     .find(|m| m.matches(&c.agent, inputs))
                     .map(|m| m.model.clone())
             })
-            .or_else(|| inputs.decider.filter(|_| claude).map(str::to_owned))
-            .or_else(|| claude.then(|| default_claude_model(inputs.stage).to_owned()));
+            .or_else(|| {
+                models
+                    .filter(|m| m.takes_decider_pick)
+                    .and(inputs.decider)
+                    .map(str::to_owned)
+            })
+            .or_else(|| (models?.stage_default)(inputs.stage).map(str::to_owned));
         Candidate {
             agent: c.agent,
             model,
@@ -723,10 +682,7 @@ pub fn check(config: &RoutingConfig) -> CheckReport {
 /// Arguments of a cheap, side-effect-free "list models" command, when the
 /// adapter's CLI has one.
 pub fn model_list_args(kind: AdapterKind) -> Option<&'static [&'static str]> {
-    match kind {
-        AdapterKind::Opencode | AdapterKind::Agy => Some(&["models"]),
-        AdapterKind::Claude | AdapterKind::Hermes => None,
-    }
+    kind.definition().models.list_args
 }
 
 /// First whitespace-separated token of each line, skipping progress lines.
@@ -1231,8 +1187,12 @@ agy = "gemini-4-neon-high"
 "#,
         )?;
         let for_agent = |agent: &str, name: &str| {
-            let claude = agent == "claude";
-            config.job_model_for(agent, claude, name)
+            let adapter = if agent == "claude" {
+                AdapterKind::Claude
+            } else {
+                AdapterKind::Agy
+            };
+            config.job_model_for(agent, adapter, name)
         };
         // A built-in alias keeps Claude's entry and gains the owner's.
         assert_eq!(for_agent("claude", "fast").as_deref(), Some("haiku"));

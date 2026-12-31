@@ -238,9 +238,9 @@ pub fn tool_calls(stdout: &str) -> Vec<ToolCall> {
 mod tests {
     use super::*;
 
-    const NORMAL: &str = include_str!("../../../docs/fixtures/claude/normal.stdout.jsonl");
+    const NORMAL: &str = include_str!("../../../../../docs/fixtures/claude/normal.stdout.jsonl");
     const BAD_MODEL: &str =
-        include_str!("../../../docs/fixtures/claude/error-bad-model.stdout.jsonl");
+        include_str!("../../../../../docs/fixtures/claude/error-bad-model.stdout.jsonl");
 
     #[test]
     fn the_recorded_normal_run_succeeds_with_normalized_usage() {

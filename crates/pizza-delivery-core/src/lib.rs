@@ -1,7 +1,8 @@
+pub mod agents;
 pub mod api;
 pub mod budget;
 pub mod classify;
-pub mod claude;
+pub use agents::claude::stream as claude;
 pub mod conciliate;
 pub mod context;
 pub mod disambiguate;

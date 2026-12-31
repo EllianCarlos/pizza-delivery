@@ -7,21 +7,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use pizza_delivery_core::routing::{
-    check, model_known, model_list_args, parse_model_list, AdapterKind, CheckReport, RoutingConfig,
+    check, model_known, model_list_args, parse_model_list, CheckReport, RoutingConfig,
 };
 
 use crate::config::Config;
 
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
-
-fn adapter_name(kind: AdapterKind) -> &'static str {
-    match kind {
-        AdapterKind::Claude => "claude",
-        AdapterKind::Opencode => "opencode",
-        AdapterKind::Hermes => "hermes",
-        AdapterKind::Agy => "agy",
-    }
-}
 
 fn candidate_label(agent: &str, model: Option<&str>) -> String {
     model.map_or_else(|| agent.to_owned(), |m| format!("{agent}:{m}"))
@@ -128,7 +119,7 @@ pub fn model_warnings(routing: &RoutingConfig, report: &CheckReport) -> Vec<Stri
         .filter_map(|(agent, models)| {
             let def = routing.agents.get(agent)?;
             let args = model_list_args(def.adapter)?;
-            let adapter = adapter_name(def.adapter);
+            let adapter = def.adapter.definition().name;
             Some(match list_models(&def.command, args) {
                 Err(reason) => vec![format!(
                     "warning: agent '{agent}': could not list models via `{adapter} {}` ({reason}); model names not verified",
