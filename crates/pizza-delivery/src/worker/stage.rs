@@ -1,7 +1,9 @@
 use super::*;
 
 impl Worker<'_> {
-    pub(super) fn beat(&self, stage_id: &str, stop: &AtomicBool) {
+    /// Renews the claim's lease until `stop`, and stops its agent if the lease
+    /// is gone.
+    pub(super) fn beat(&self, claim: &Claim, stage_id: &str, stop: &AtomicBool) {
         let interval = Duration::from_millis(self.config.heartbeat_ms);
         let mut waited = Duration::ZERO;
         while !stop.load(Ordering::SeqCst) {
@@ -10,7 +12,10 @@ impl Worker<'_> {
             if waited >= interval {
                 waited = Duration::ZERO;
                 let expires = self.env.now_ms() + self.config.lease_ttl_ms;
-                let _ = self.with_store(|s| s.heartbeat(stage_id, &self.config.holder, expires));
+                if let Ok(false) = self.with_store(|s| s.heartbeat(stage_id, &claim.token, expires))
+                {
+                    let _ = claim.stop_agent();
+                }
             }
         }
     }
@@ -141,7 +146,12 @@ impl Worker<'_> {
             + earlier_rounds)
             .min(routed.candidates.len().saturating_sub(1));
         for (position, candidate) in routed.candidates.iter().enumerate().skip(start) {
-            match self.try_candidate(claimed, &run, position, candidate, note.as_deref())? {
+            let attempt =
+                self.try_candidate(claimed, &run, position, candidate, note.as_deref())?;
+            if !self.holds_claim(&job.id)? {
+                return Ok(Verdict::Fail("the lease is gone".to_owned()));
+            }
+            match attempt {
                 Attempt::Settled(verdict) => return Ok(verdict),
                 Attempt::Quota { until_ms, reason } => {
                     waits.push(until_ms);
@@ -341,7 +351,17 @@ impl Worker<'_> {
         let started = self.env.now_ms();
         let output = agent.run(&invocation, &mut |pid| {
             let start = start_ticks(pid).unwrap_or_default();
-            let _ = self.with_store(|s| s.set_lease_process(&claimed.stage_id, pid, start));
+            if let Some(claim) = self.claim {
+                if let Ok(mut agent) = claim.agent.lock() {
+                    *agent = Some((pid, start));
+                }
+                let recorded = self.with_store(|s| {
+                    s.set_lease_process(&claimed.stage_id, &claim.token, pid, start)
+                });
+                if let Ok(false) = recorded {
+                    kill_group(pid);
+                }
+            }
             if self.cancelled(&job.id) {
                 terminate_group(pid);
             }

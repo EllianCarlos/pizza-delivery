@@ -309,6 +309,7 @@ impl Rig {
             fleet: &self.fleet,
             routing: &self.routing,
             config: &self.config,
+            claim: None,
         }
     }
 

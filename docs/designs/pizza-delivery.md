@@ -76,7 +76,7 @@ Hand-off spec for implementing `pizza-delivery` in its own repository (`EllianCa
 
 ## Workers and isolation
 
-- **Leases**: a small mutable operational table (holder, expiry, child process id and start time), heartbeated by the daemon. The ledger records only claimed, lease-expired and released. Rebuildable after a crash.
+- **Leases**: a small mutable operational table (holder, expiry, child process id and start time), heartbeated by the daemon. The ledger records only claimed, lease-expired and released. Rebuildable after a crash. The holder is a token unique to one claim (`daemon-<pid>/<ulid>`): every append, heartbeat and release of a running claim checks it, and a claim that finds its lease gone stops its agent and writes nothing more.
 - **Scheduling**: caps on running stages: global (default 2), per agent (from routing config), per repo (default 2). Stages within a job are sequential. Queue order is priority, then submit time; `--priority` on submit; follow-up jobs default to high priority.
 - **Worktrees**: one per job, reused across stages, at `<data-dir>/worktrees/<repo-slug>/<job-id>` on branch `pizza/<job-id>` from the repo's default branch. A follow-up job branches from the parent's tip when the parent made commits. A completed, pushed, clean worktree is removed after a retention period (default 14 days). Failed jobs and any worktree with unpushed or dirty work are never deleted automatically.
 - **Git safety**: the daemon serializes git administration per repo (worktree add and remove, fetch, prune) with an in-process lock. The ship step (push `pizza/<job-id>`, open the draft PR) is a deterministic daemon effect; agents only commit locally. Local git and gh credentials are the owner's.

@@ -17,6 +17,8 @@
 //! (`PIZZA_DELIVERY_LEASE_TTL_MS`), heartbeat every TTL/3 = 10 000 ms, and the
 //! heartbeat thread only runs while `agent.run` is in progress (stage.rs).
 
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use pizza_delivery_core::event::Actor;
@@ -279,7 +281,7 @@ fn parked(rig: &mut Rig) -> (Receiver<()>, Sender<()>) {
     let (release_tx, release_rx) = channel();
     let inner = FakeAgent {
         tag: "claude".into(),
-        scripts: Mutex::new(vec![good()].into()),
+        scripts: Mutex::new(vec![good(), good()].into()),
         egress: Arc::clone(&rig.egress),
         prompts: Arc::clone(&rig.prompts),
     };
@@ -353,6 +355,109 @@ fn a_run_whose_lease_was_reaped_cannot_write_to_the_failed_job() -> Result<()> {
             "stale run appended after the job failed: {:?}",
             rig.kinds()?
         );
+        Ok(())
+    })
+}
+
+/// An agent that runs a real process in its own group, as the real adapters
+/// do, and reports the signal that ended it.
+struct Sleeper {
+    spawned: Mutex<Sender<()>>,
+    go: Mutex<Receiver<()>>,
+    ended: Mutex<Sender<Option<i32>>>,
+}
+
+impl Agent for Sleeper {
+    fn run(&self, _: &Invocation, on_spawn: &mut dyn FnMut(u32)) -> Result<AgentOutput> {
+        acquire(&self.spawned, "spawned")?.send(())?;
+        acquire(&self.go, "go")?.recv()?;
+        let mut child = Command::new("sleep").arg("5").process_group(0).spawn()?;
+        on_spawn(child.id());
+        let status = child.wait()?;
+        acquire(&self.ended, "ended")?.send(status.signal())?;
+        Err(anyhow!("agent stopped"))
+    }
+}
+
+/// Runs one claim whose lease another reaper drops, before or after the agent
+/// process exists, and returns the signal that ended the process.
+fn signal_after_losing_the_lease(heartbeat_ms: u64, before_spawn: bool) -> Result<Option<i32>> {
+    let mut rig = Rig::new(vec![])?;
+    rig.config.heartbeat_ms = heartbeat_ms;
+    let (spawned_tx, spawned) = channel();
+    let (go, go_rx) = channel();
+    let (ended_tx, ended) = channel();
+    rig.fleet = Fleet::new(vec![(
+        "claude".to_owned(),
+        AdapterKind::Claude,
+        Box::new(Sleeper {
+            spawned: Mutex::new(spawned_tx),
+            go: Mutex::new(go_rx),
+            ended: Mutex::new(ended_tx),
+        }) as Box<dyn Agent>,
+    )]);
+
+    std::thread::scope(|scope| -> Result<Option<i32>> {
+        let run = scope.spawn(|| rig.worker().run_once());
+        spawned.recv()?;
+        if !before_spawn {
+            go.send(())?;
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let lease = rig
+            .with_store(|s| s.lease_of_job(&JobId::new("J1")))?
+            .ok_or_else(|| anyhow!("no lease"))?;
+        let gone = EventPayload::LeaseExpired {
+            holder: lease.holder,
+        };
+        rig.with_store(|s| s.append_event(event("gone", &lease.stage_id, gone)))?;
+        if before_spawn {
+            go.send(())?;
+        }
+        let signal = ended.recv()?;
+        run.join().map_err(|_| anyhow!("worker panicked"))??;
+        Ok(signal)
+    })
+}
+
+#[test]
+fn an_agent_whose_lease_is_gone_is_stopped_by_the_heartbeat() -> Result<()> {
+    assert_eq!(signal_after_losing_the_lease(50, false)?, Some(9));
+    Ok(())
+}
+
+#[test]
+fn an_agent_spawned_after_its_lease_is_gone_is_stopped_at_once() -> Result<()> {
+    assert_eq!(signal_after_losing_the_lease(3_600_000, true)?, Some(9));
+    Ok(())
+}
+
+#[test]
+fn a_first_attempt_cannot_settle_append_or_release_for_the_second_under_one_daemon() -> Result<()> {
+    let mut rig = Rig::new(vec![])?;
+    rig.config.heartbeat_ms = 3_600_000;
+    let (started, release) = parked(&mut rig);
+    let ttl = rig.config.lease_ttl_ms;
+
+    std::thread::scope(|scope| -> Result<()> {
+        // Owned here so a failed assertion drops it and frees the parked agents.
+        let release = release;
+        let first = scope.spawn(|| rig.worker().run_once());
+        started.recv()?;
+        advance(&rig, ttl + 1);
+        rig.worker().reap()?;
+        let second = scope.spawn(|| rig.worker().run_once());
+        started.recv()?;
+        let before = rig.timeline()?.len();
+
+        release.send(())?;
+        first.join().map_err(|_| anyhow!("worker panicked"))??;
+        assert_eq!(rig.timeline()?.len(), before, "the first attempt wrote");
+        assert_eq!(live_leases(&rig)?, 1);
+
+        release.send(())?;
+        second.join().map_err(|_| anyhow!("worker panicked"))??;
+        assert_eq!(count(&rig, "stage-succeeded")?, 1);
         Ok(())
     })
 }

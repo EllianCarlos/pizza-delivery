@@ -258,6 +258,7 @@ fn work_loop(
         fleet: &fleet,
         routing: &config.routing,
         config: &worker_config,
+        claim: None,
     };
     while !stop.load(Ordering::SeqCst) {
         match worker.run_once() {
@@ -321,6 +322,7 @@ fn janitor_loop(
         fleet: &fleet,
         routing: &config.routing,
         config: &worker_config,
+        claim: None,
     };
     let mut last_sweep = Instant::now();
     while !stop.load(Ordering::SeqCst) {
@@ -389,6 +391,7 @@ pub fn serve(
             fleet: &fleet,
             routing: &config.routing,
             config: &worker_config,
+            claim: None,
         };
         if let Err(e) = recovery.reap() {
             eprintln!("recovery: {e:#}");

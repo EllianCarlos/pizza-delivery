@@ -62,8 +62,8 @@ pub struct ExpiredLease {
 pub enum StoreError {
     #[error("store failure: {0}")]
     Backend(String),
-    /// A stage event arrived after the job already failed, completed or
-    /// needed a human: a stale run that outlived its lease. Not recorded.
+    /// A write from a stale run: its claim no longer holds a lease, or a
+    /// stage event arrived after the job had already finished. Not recorded.
     #[error("event dropped: {0}")]
     Fenced(String),
 }
@@ -77,16 +77,27 @@ pub trait Store: Send {
     fn events_since(&self, after: u64, limit: usize) -> Result<Vec<(u64, Event)>, StoreError>;
     fn quota_events(&self) -> Result<Vec<Event>, StoreError>;
     fn append_event(&mut self, event: NewEvent) -> Result<Event, StoreError>;
+    /// Appends for a running claim, only while `holder`, the claim's token,
+    /// still holds its lease.
+    fn append_claimed(&mut self, holder: &str, event: NewEvent) -> Result<Event, StoreError>;
     fn claim_stage(&mut self, request: ClaimRequest) -> Result<Option<Claimed>, StoreError>;
     /// Extends the lease on a stage, only while `holder` still holds it.
+    /// `false` means the lease is gone.
     fn heartbeat(
         &mut self,
         stage_id: &str,
         holder: &str,
         expires_ms: i64,
-    ) -> Result<(), StoreError>;
-    fn set_lease_process(&mut self, stage_id: &str, pid: u32, start: u64)
-        -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
+    /// Records the agent process of a lease, only while `holder` still holds
+    /// it. `false` means the lease is gone.
+    fn set_lease_process(
+        &mut self,
+        stage_id: &str,
+        holder: &str,
+        pid: u32,
+        start: u64,
+    ) -> Result<bool, StoreError>;
     fn expired_leases(&self, now_ms: i64) -> Result<Vec<ExpiredLease>, StoreError>;
     fn lease_of_job(&self, job: &JobId) -> Result<Option<ExpiredLease>, StoreError>;
 }
