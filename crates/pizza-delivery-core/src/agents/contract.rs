@@ -27,7 +27,7 @@ impl Recording {
 }
 
 /// Every `<case>.stdout.*` recorded for the agent, with its stderr and exit
-/// code. `*-probe` cases record an experiment, not a stage run.
+/// code. `*-probe` experiments are read and checked like any other case.
 fn recordings(name: &str) -> std::io::Result<Vec<Recording>> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../docs/fixtures")
@@ -57,9 +57,14 @@ fn every_agent_reads_its_recorded_output() -> std::io::Result<()> {
     for &kind in AdapterKind::ALL {
         let name = kind.definition().name;
         let recorded = recordings(name)?;
+        // Both, so that a parser that reads every run the same way fails.
         assert!(
-            !recorded.is_empty(),
-            "{name}: record a run in docs/fixtures/{name}/"
+            recorded.iter().any(|r| r.exit_code == Some(0)),
+            "{name}: record a successful run in docs/fixtures/{name}/"
+        );
+        assert!(
+            recorded.iter().any(|r| r.exit_code != Some(0)),
+            "{name}: record a failed run in docs/fixtures/{name}/"
         );
         for r in &recorded {
             let failed = classify(kind, &r.run(), None).failure.is_some();

@@ -2,9 +2,9 @@
 
 Each agent CLI is one `AgentDefinition` in `crates/pizza-delivery-core/src/agents/`. The rest of the code asks the definition and never matches on `AdapterKind`.
 
-1. Record real output from the CLI in `docs/fixtures/<name>/`: `<case>.stdout.<ext>`, `<case>.stderr.txt` and `<case>.exitcode`. Record at least a successful run (`normal`) and a failed one (`error-<what>`). Remove private text and secrets first.
+1. Record real output from the CLI in `docs/fixtures/<name>/`: `<case>.stdout.<ext>`, `<case>.stderr.txt` and `<case>.exitcode`. The contract test requires at least one successful run (exit code 0) and one failed one. Remove private text and secrets first.
 2. Add a module `agents/<name>.rs` with a `DEFINITION` constant. `opencode.rs` is the shortest example to copy.
-3. Add one line, `Variant => <name>,`, to the `agents!` list in `agents/mod.rs`. `<name>` is also the `adapter` value in the routing file, so it must equal the variant in kebab case.
+3. In `agents/mod.rs`, add `mod <name>;` and one line, `Variant => <name>,`, to the `agents!` list. `<name>` is also the `adapter` value in the routing file, so it must equal the variant in kebab case.
 4. Run `cargo test -p pizza-delivery-core agents::`. A missing field does not compile. The contract test fails on a missing recording, a recording whose exit code disagrees with the classification, a command that drops the prompt or the model, or inconsistent data.
 5. Declare the agent in the owner's routing file under `[agents.<name>]` and add it to a `chain`. Run `pizza-delivery routing check`.
 6. Mention it in the Routing section of the README.
