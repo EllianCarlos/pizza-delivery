@@ -2,9 +2,18 @@ mod harness;
 
 use harness::{Harness, LedgerRow, TestResult};
 
-const BLOCKING: &str =
-    "## Decision\nreject\n\n## Does what was asked\nyes\n\n## Code quality\ngood\n\n## Findings\n- [blocking] null deref in parser\n  Evidence: parser.rs:1\n- [non-blocking] rename helper\n  Evidence: parser.rs:2\n\n## Criteria\nNone\n";
-const CLEAN: &str = "## Decision\napprove\n\n## Does what was asked\nyes\n\n## Code quality\ngood\n\n## Findings\nNone\n\n## Criteria\nNone\n";
+const BLOCKING: &str = concat!(
+    r#"{"decision":"reject","would_merge":false,"does_what_was_asked":{"answer":"yes","why":"it does"},"#,
+    r#""code_quality":{"answer":"good","why":"tidy"},"findings":["#,
+    r#"{"blocking":true,"text":"null deref in parser","evidence":"parser.rs:1"},"#,
+    r#"{"blocking":false,"text":"rename helper","evidence":"parser.rs:2"}],"criteria":[]}"#,
+    "\n"
+);
+const CLEAN: &str = concat!(
+    r#"{"decision":"approve","would_merge":true,"does_what_was_asked":{"answer":"yes","why":"it does"},"#,
+    r#""code_quality":{"answer":"good","why":"tidy"},"findings":[],"criteria":[]}"#,
+    "\n"
+);
 const SPEC: &str =
     "## Problem\np\n\n## Solution\ns\n\n## Acceptance criteria\n- a\n\n## Seams\n- cli\n";
 const GOOD_TICKETS: &[(&str, &str)] = &[
@@ -59,10 +68,10 @@ touch fixed.txt
 ;;
 review)
 if [ -f fixed.txt ]; then
-cat > "$STAGE_DIR/review.md" <<'R'
+cat > "$STAGE_DIR/review.json" <<'R'
 {after}R
 else
-cat > "$STAGE_DIR/review.md" <<'R'
+cat > "$STAGE_DIR/review.json" <<'R'
 {first}R
 fi
 ;;
@@ -324,7 +333,7 @@ fn agent_invoked_events_carry_template_name_version_and_prompt_hash() -> TestRes
     for row in &invoked {
         let expected = match row.payload["template"].as_str() {
             Some("disambiguate") => 1,
-            Some("review") => 3,
+            Some("review") => 4,
             _ => 2,
         };
         assert_eq!(row.payload["version"], expected);

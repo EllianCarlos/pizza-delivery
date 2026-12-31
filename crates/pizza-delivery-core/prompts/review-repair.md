@@ -1,37 +1,25 @@
 ---
-version: 1
+version: 2
 ---
-The review report below could not be read because it does not follow the required format. Rewrite the report in that format. Do not review again, do not change code, and do not add, drop, soften or re-rank anything it says. If it says the change must not be merged, the decision is reject and that is a [blocking] finding.
+The review below could not be read because it does not follow the required format. Rewrite it in that format. Do not review again, do not change code, and do not add, drop, soften or re-rank anything it says. If it says the change must not be merged, the decision is "reject", "would_merge" is false and that is a blocking finding.
 
-Write the rewritten report to {{artifact_dir}}/review.md with exactly these sections:
+Write the verdict to {{artifact_dir}}/review.json:
 
-## Decision
-approve or reject, the single word
+{
+  "decision": "approve" or "reject",
+  "would_merge": true or false,
+  "does_what_was_asked": {"answer": "yes" or "no", "why": "..."},
+  "code_quality": {"answer": "good" or "poor", "why": "..."},
+  "findings": [{"blocking": true or false, "text": "...", "evidence": "..."}],
+  "criteria": [{"text": "...", "result": "met", "not_met" or "not_verified", "proof": "..."}]
+}
 
-## Does what was asked
-yes or no, the single word on the first line, then the report's reason
+Every field is required, no other field is allowed, and no "why", "text", "evidence" or "proof" may be empty. Take every answer from the review. If it gives no answer to one of them, leave that field out rather than guess. Where it gives no evidence or proof, write "none given".
 
-## Code quality
-good or poor, the single word on the first line, then the report's reason
-
-Take both answers from the report. If it gives no answer to one of them, leave that section out rather than guess.
-
-## Findings
-- [blocking] or [non-blocking] followed by the finding
-  Evidence: the evidence the report gives, or "none given"
-
-Every finding is a `- ` bullet with its tag and an indented `Evidence:` line. Write `None` alone when the report has no findings.
-
-## Criteria
-- [met], [not-met] or [not-verified] followed by each acceptance criterion the report judges
-
-Write `None` alone when the report judges no criteria.
-
-## Summary
-The report's own summary.
+Copy the review's own words into {{artifact_dir}}/review.md.
 
 Job: {{job}}
 Stage: {{stage}}
 
-Report to rewrite:
+Review to rewrite:
 {{review_report}}

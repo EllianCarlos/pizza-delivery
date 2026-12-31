@@ -1,3 +1,4 @@
+use super::verdicts::{earlier_report, Earlier};
 use super::*;
 
 impl Worker<'_> {
@@ -56,6 +57,10 @@ impl Worker<'_> {
             _ => None,
         });
         let report = events.iter().rev().find_map(|e| match &e.payload {
+            EventPayload::ArtifactRecorded { kind, path, .. } if kind == "review-verdict" => {
+                let ruling = review::Verdict::read(&self.read_data(path)?).ok()?;
+                Some(ruling.render())
+            }
             EventPayload::ArtifactRecorded { kind, path, .. }
                 if kind == "review-report" || kind == "ci-failure" =>
             {
@@ -65,19 +70,18 @@ impl Worker<'_> {
         });
         let inherited = self.earlier_assumptions(&events, &claimed.stage_id);
         let artifact_dir = self.config.data_dir.join(&run.relative);
-        // After an unreadable review, one attempt only rewrites the first report.
-        let unreadable = retry_history(&events, &claimed.stage_id)
-            .iter()
-            .filter(|c| **c == RetryCause::ReviewFormat)
-            .count();
-        let first = (claimed.name == "review" && unreadable == 1)
-            .then(|| run.relative.join("review-first.md"))
-            .and_then(|path| self.read_data(&path.to_string_lossy()));
-        let template = match first {
-            Some(_) => "review-repair",
-            None => &claimed.name,
-        };
-        let report = first.clone().or(report);
+        let mut template = claimed.name.as_str();
+        let mut report = report;
+        if claimed.name == "review" {
+            match earlier_report(&artifact_dir, &events, &claimed.stage_id)? {
+                Earlier::Repair(original) => {
+                    template = "review-repair";
+                    report = Some(original.quoted());
+                }
+                Earlier::Input(first) => report = Some(first.quoted()),
+                Earlier::Nothing => {}
+            }
+        }
         Ok(pizza_delivery_core::prompt::render_template(
             &self.templates(),
             template,

@@ -119,7 +119,7 @@ fn the_prompt_template_version_is_recorded() -> TestResult {
     assert!(invoked.iter().all(|p| p["version"]
         == match p["template"].as_str() {
             Some("disambiguate") => 1,
-            Some("review") => 3,
+            Some("review") => 4,
             _ => 2,
         }));
     Ok(())

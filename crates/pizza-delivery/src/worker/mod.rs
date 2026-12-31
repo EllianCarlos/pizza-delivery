@@ -621,6 +621,7 @@ mod record;
 mod shadow;
 mod ship;
 mod stage;
+mod verdicts;
 
 #[cfg(test)]
 mod tests;

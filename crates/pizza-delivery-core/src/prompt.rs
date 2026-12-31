@@ -279,11 +279,18 @@ mod tests {
     }
 
     #[test]
+    fn the_review_prompt_keeps_minor_style_from_making_quality_poor() {
+        assert!(render_stage("review").is_some_and(|p| p.text.contains(
+            "Minor style remarks are non-blocking findings and do not make the code quality \"poor\""
+        )));
+    }
+
+    #[test]
     fn the_rendering_records_template_name_version_and_the_hash_of_the_text() {
         let prompt = render_stage("review");
         assert_eq!(
             prompt.as_ref().map(|p| (p.template.as_str(), p.version)),
-            Some(("review", 3))
+            Some(("review", 4))
         );
         assert_eq!(
             prompt.as_ref().map(|p| p.prompt_sha256.clone()),

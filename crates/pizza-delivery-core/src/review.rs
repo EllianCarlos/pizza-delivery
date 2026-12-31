@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::handoff::sections;
@@ -7,24 +9,14 @@ pub const MAX_FIX_ROUNDS: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ReviewError {
-    #[error("review report has no 'Decision' section saying approve or reject")]
-    Decision,
-    #[error("review report has no 'Does what was asked' section starting with yes or no")]
-    Asked,
-    #[error("review report has no 'Code quality' section starting with good or poor")]
-    Quality,
+    #[error("review.json is not a readable verdict: {0}")]
+    Unreadable(String),
     #[error("review report has no 'Findings' section")]
     MissingFindings,
-    #[error("review report has an empty 'Findings' section; write None when there are none")]
+    #[error("the 'Findings' section holds neither a tagged finding nor None")]
     EmptyFindings,
     #[error("finding is not classified as [blocking] or [non-blocking]: {0}")]
     Unclassified(String),
-    #[error("finding has no 'Evidence:' line: {0}")]
-    NoEvidence(String),
-    #[error("review report has no 'Criteria' section listing [met], [not-met] or [not-verified], or None")]
-    Criteria,
-    #[error("review report has more than one '{0}' section")]
-    Repeated(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,68 +25,306 @@ pub struct Finding {
     pub text: String,
 }
 
-const ASKED: &str = "does what was asked";
-
-/// Wordings that hold a change back wherever in a report they appear.
-const HOLDS: [&str; 9] = [
-    "should not be merged",
-    "shouldn't be merged",
-    "must not be merged",
-    "cannot be merged",
-    "do not merge",
-    "don't merge",
-    "not ready to merge",
-    "not safe to merge",
-    "not mergeable",
-];
-
-/// Parses a new review verdict. Anything that does not follow the format is
-/// an error, never an approval. A rejection, an unmet criterion or a hold in
-/// the text always yields at least one blocking finding.
-pub fn parse_report(text: &str) -> Result<Vec<Finding>, ReviewError> {
-    let found = sections(text);
-    let rejected = match section(&found, "decision", "Decision")? {
-        None => return Err(ReviewError::Decision),
-        Some(body) => match body.trim().trim_matches(['*', '.']).to_lowercase().as_str() {
-            "approve" => false,
-            "reject" => true,
-            _ => return Err(ReviewError::Decision),
-        },
-    };
-    let asked = section(&found, ASKED, "Does what was asked")?;
-    let (delivers, why_not) = answer(asked, ["yes", "no"]).ok_or(ReviewError::Asked)?;
-    let quality = section(&found, "code quality", "Code quality")?;
-    let (sound, why_poor) = answer(quality, ["good", "poor"]).ok_or(ReviewError::Quality)?;
-    let body = section(&found, "findings", "Findings")?.ok_or(ReviewError::MissingFindings)?;
-    let mut findings = strict_findings(body)?;
-    if !delivers {
-        findings.push(held(format!(
-            "the change does not do what was asked. {why_not}"
-        )));
-    }
-    if !sound {
-        findings.push(held(format!("the code is not good enough. {why_poor}")));
-    }
-    let criteria = section(&found, "criteria", "Criteria")?.ok_or(ReviewError::Criteria)?;
-    for unmet in unmet_criteria(criteria)? {
-        findings.push(held(format!("acceptance criterion not met: {unmet}")));
-    }
-    add_holds(text, &mut findings);
-    if rejected && blocking(&findings).is_empty() {
-        findings.push(held("the review rejected the change".to_owned()));
-    }
-    Ok(findings)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Choice {
+    Approve,
+    Reject,
 }
 
-/// Loads a recorded report, including ones saved before reviews carried a
-/// decision. Those are read by their tagged findings, with prose after them
-/// taken as commentary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum YesNo {
+    Yes,
+    No,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GoodPoor {
+    Good,
+    Poor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Met,
+    NotMet,
+    NotVerified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asked {
+    pub answer: YesNo,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quality {
+    pub answer: GoodPoor,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reported {
+    pub blocking: bool,
+    pub text: String,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Criterion {
+    pub text: String,
+    pub result: Outcome,
+    pub proof: String,
+}
+
+/// The reviewer's `review.json`. It alone decides whether a change merges; the
+/// report beside it is for people.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Verdict {
+    pub decision: Choice,
+    pub would_merge: bool,
+    pub does_what_was_asked: Asked,
+    pub code_quality: Quality,
+    pub findings: Vec<Reported>,
+    pub criteria: Vec<Criterion>,
+}
+
+impl Verdict {
+    pub fn read(text: &str) -> Result<Self, ReviewError> {
+        let unreadable = |why: &str| ReviewError::Unreadable(why.to_owned());
+        let typed: Self = serde_json::from_str(text).map_err(|e| unreadable(&e.to_string()))?;
+        // The derived reader also takes arrays for objects and maps for words;
+        // only the documented shape survives a round trip unchanged.
+        let raw: Value = serde_json::from_str(text).map_err(|e| unreadable(&e.to_string()))?;
+        if serde_json::to_value(&typed).ok() != Some(raw) {
+            return Err(unreadable("a field has the wrong type"));
+        }
+        let mut required = vec![&typed.does_what_was_asked.why, &typed.code_quality.why];
+        required.extend(typed.findings.iter().flat_map(|f| [&f.text, &f.evidence]));
+        required.extend(typed.criteria.iter().flat_map(|c| [&c.text, &c.proof]));
+        if required.iter().any(|s| s.trim().is_empty()) {
+            return Err(unreadable("a reason, finding, evidence or proof is empty"));
+        }
+        Ok(typed)
+    }
+
+    /// The reported findings plus one blocking finding per other reason the
+    /// verdict is not an approval.
+    pub fn findings(&self) -> Vec<Finding> {
+        let mut findings: Vec<Finding> = self
+            .findings
+            .iter()
+            .map(|f| Finding {
+                blocking: f.blocking,
+                text: f.text.clone(),
+            })
+            .collect();
+        let asked = &self.does_what_was_asked;
+        let quality = &self.code_quality;
+        if asked.answer == YesNo::No {
+            findings.push(held(format!("does not do what was asked: {}", asked.why)));
+        }
+        if quality.answer == GoodPoor::Poor {
+            findings.push(held(format!("code quality is poor: {}", quality.why)));
+        }
+        for c in self.criteria.iter().filter(|c| c.result == Outcome::NotMet) {
+            findings.push(held(format!(
+                "acceptance criterion not met: {} ({})",
+                c.text, c.proof
+            )));
+        }
+        let said_no = match (self.decision, self.would_merge) {
+            (Choice::Reject, _) => Some("the review decided reject"),
+            (Choice::Approve, false) => Some("the reviewer would not merge this change"),
+            (Choice::Approve, true) => None,
+        };
+        if let Some(said_no) = said_no {
+            if blocking(&findings).is_empty() {
+                let mut reasons = vec![asked.why.clone(), quality.why.clone()];
+                reasons.extend(self.findings.iter().map(|f| f.text.clone()));
+                findings.push(held(format!("{said_no}; it wrote: {}", reasons.join("; "))));
+            }
+        }
+        findings
+    }
+
+    pub fn approves(&self) -> bool {
+        blocking(&self.findings()).is_empty()
+    }
+
+    pub fn unverified(&self) -> Vec<String> {
+        self.criteria
+            .iter()
+            .filter(|c| c.result == Outcome::NotVerified)
+            .map(|c| format!("{} ({})", c.text, c.proof))
+            .collect()
+    }
+
+    /// What the fix stage is given.
+    pub fn render(&self) -> String {
+        let outcome = if self.approves() {
+            "approved"
+        } else {
+            "rejected"
+        };
+        let mut out = format!("Review verdict: {outcome}\n\nReasons it is not approved:\n");
+        let findings = self.findings();
+        for f in blocking(&findings) {
+            out.push_str(&format!("- [blocking] {}\n", f.text));
+        }
+        out.push_str("\nFindings:\n");
+        for f in &self.findings {
+            let tag = if f.blocking {
+                "blocking"
+            } else {
+                "non-blocking"
+            };
+            out.push_str(&format!(
+                "- [{tag}] {}\n  Evidence: {}\n",
+                f.text, f.evidence
+            ));
+        }
+        out.push_str("\nAcceptance criteria:\n");
+        for c in &self.criteria {
+            let result = match c.result {
+                Outcome::Met => "met",
+                Outcome::NotMet => "not met",
+                Outcome::NotVerified => "not verified",
+            };
+            out.push_str(&format!("- [{result}] {}\n  Proof: {}\n", c.text, c.proof));
+        }
+        out
+    }
+}
+
+fn held(text: String) -> Finding {
+    Finding {
+        blocking: true,
+        text,
+    }
+}
+
+/// Whether an unreadable report is whole enough to be rewritten in the right
+/// format. An empty or cut-off one is reviewed again instead.
+pub fn repairable(original: &str) -> bool {
+    let text = original.trim();
+    !text.is_empty()
+        && text.matches("```").count() % 2 == 0
+        && (!text.contains('{') || has_whole_object(text))
+}
+
+fn has_whole_object(text: &str) -> bool {
+    let (mut depth, mut quoted, mut escaped) = (0_u32, false, false);
+    for c in text.chars().skip_while(|c| *c != '{') {
+        if quoted {
+            quoted = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+            continue;
+        }
+        match c {
+            '"' => quoted = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a rewrite of an unreadable report may end in approval: the original
+/// verdict was a whole object that said approve, and nothing in it or in the
+/// report beside it reads as a no. Anything doubtful is left to a new review,
+/// which costs one run; a wrong yes merges.
+pub fn may_repair_to_approval(verdict: &str, report: &str) -> bool {
+    if !repairable(verdict) || !has_whole_object(verdict) {
+        return false;
+    }
+    let mut texts = vec![verdict.to_owned(), report.to_owned()];
+    // Decodes escapes, so no word hides behind them.
+    let start = verdict.find('{').unwrap_or_default();
+    let mut values = serde_json::Deserializer::from_str(&verdict[start..]).into_iter::<Value>();
+    if let Some(Ok(value)) = values.next() {
+        texts.push(value.to_string());
+    }
+    let words: Vec<Vec<String>> = texts.iter().map(|t| words(t)).collect();
+    words.first().is_some_and(|w| says_approve(w)) && !words.iter().any(|w| says_no(w))
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn following(words: &[String], at: usize) -> impl Iterator<Item = &str> {
+    words
+        .iter()
+        .skip(at + 1)
+        .map(String::as_str)
+        .filter(|w| *w != "is")
+}
+
+fn says_approve(words: &[String]) -> bool {
+    words.iter().enumerate().any(|(i, w)| {
+        w == "decision" && matches!(following(words, i).next(), Some("approve" | "approved"))
+    })
+}
+
+fn says_no(words: &[String]) -> bool {
+    words.iter().enumerate().any(|(i, word)| {
+        let next = following(words, i).next().unwrap_or_default();
+        let before = i.checked_sub(1).and_then(|p| words.get(p));
+        let soon = |wanted: &[&str], within: usize| {
+            following(words, i)
+                .take(within)
+                .any(|w| wanted.contains(&w))
+        };
+        match word.as_str() {
+            "poor" | "unmet" | "notmet" | "cannot" => true,
+            w if w.starts_with("reject") => true,
+            "not" => soon(
+                &["met", "approve", "approved", "merge", "merged", "mergeable"],
+                3,
+            ),
+            "blocking" => !matches!(before, Some(w) if w == "non") && next != "false",
+            "decision" => !matches!(next, "approve" | "approved"),
+            "merge" => {
+                matches!(next, "no" | "false")
+                    || (before.is_some_and(|w| w == "would") && !matches!(next, "true" | "yes"))
+            }
+            "answer" => !matches!(next, "yes" | "good" | "true"),
+            "result" => !(next == "met" || (next == "not" && soon(&["verified"], 2))),
+            "asked" => soon(&["no", "false"], 2),
+            "quality" => soon(&["bad", "no"], 2),
+            "changes" => next == "requested" || before.is_some_and(|w| w.starts_with("request")),
+            _ => false,
+        }
+    })
+}
+
+/// Loads a report saved before reviews wrote `review.json`. Such a report is
+/// read by its tagged findings, with prose after them taken as commentary.
 pub fn parse_saved(text: &str) -> Result<Vec<Finding>, ReviewError> {
     let found = sections(text);
-    if found.iter().any(|(title, _)| title == "decision") {
-        return parse_report(text);
-    }
-    let body = section(&found, "findings", "Findings")?.ok_or(ReviewError::MissingFindings)?;
+    let (_, body) = found
+        .iter()
+        .find(|(title, _)| title == "findings")
+        .ok_or(ReviewError::MissingFindings)?;
     let mut findings: Vec<Finding> = Vec::new();
     let mut said_none = false;
     for line in body.lines().filter(|l| !l.trim().is_empty()) {
@@ -115,65 +345,7 @@ pub fn parse_saved(text: &str) -> Result<Vec<Finding>, ReviewError> {
     if findings.is_empty() && !said_none {
         return Err(ReviewError::EmptyFindings);
     }
-    add_holds(text, &mut findings);
     Ok(findings)
-}
-
-/// The line by which a report, readable or not, holds the change back.
-pub fn hold_line(text: &str) -> Option<&str> {
-    let mut section = String::new();
-    text.lines().map(str::trim).find(|line| {
-        if let Some(title) = line.strip_prefix("## ") {
-            section = title.trim().to_lowercase();
-            return false;
-        }
-        says_hold(line)
-            || unlisted(line).to_lowercase().starts_with("[blocking]")
-            || (section == "decision" && first_word(line) == "reject")
-            || (section == ASKED && first_word(line) == "no")
-    })
-}
-
-/// When a later report approves what the first, badly formatted one held
-/// back, the hold stands: returns the report to record instead.
-pub fn carry_hold(first: &str, later: &str) -> Option<String> {
-    let line = hold_line(first)?;
-    if !blocking(&parse_report(later).ok()?).is_empty() {
-        return None;
-    }
-    Some(format!(
-        "## Decision\nreject\n\n## Findings\n- [blocking] the first review of this stage held the change back: {line}\n  Evidence: review-first.md\n\n## Does what was asked\nyes\n\n## Code quality\ngood\n\n## Criteria\nNone\n\n## Later report\n\n{}",
-        later.replace("## ", "### ")
-    ))
-}
-
-fn first_word(line: &str) -> String {
-    line.split(|c: char| !c.is_alphanumeric())
-        .find(|word| !word.is_empty())
-        .unwrap_or_default()
-        .to_lowercase()
-}
-
-/// A section whose first line is one of two words, `[positive, negative]`,
-/// with any explanation on the lines after it.
-fn answer(body: Option<&str>, [positive, negative]: [&str; 2]) -> Option<(bool, String)> {
-    let mut lines = body?.lines().map(str::trim).filter(|l| !l.is_empty());
-    let said = lines.next()?.trim_matches(['*', '.']).to_lowercase();
-    let why = lines.collect::<Vec<_>>().join(" ");
-    (said == positive || said == negative).then(|| (said == positive, why))
-}
-
-fn section<'a>(
-    found: &'a [(String, String)],
-    title: &str,
-    name: &'static str,
-) -> Result<Option<&'a str>, ReviewError> {
-    let mut matching = found.iter().filter(|(t, _)| t == title);
-    let first = matching.next();
-    if matching.next().is_some() {
-        return Err(ReviewError::Repeated(name));
-    }
-    Ok(first.map(|(_, body)| body.as_str()))
 }
 
 fn is_none(line: &str) -> bool {
@@ -183,122 +355,41 @@ fn is_none(line: &str) -> bool {
     )
 }
 
-fn bullet(line: &str) -> Option<&str> {
-    line.strip_prefix("- ").or_else(|| line.strip_prefix("* "))
-}
-
-fn after_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
-    let head = text.get(..tag.len())?;
-    head.eq_ignore_ascii_case(tag)
-        .then(|| text[tag.len()..].trim())
-}
-
 fn tagged(line: &str) -> Option<Finding> {
-    let item = bullet(line)?;
-    let (blocking, text) = match after_tag(item, "[blocking]") {
-        Some(text) => (true, text),
-        None => (false, after_tag(item, "[non-blocking]")?),
-    };
-    Some(Finding {
-        blocking,
-        text: text.to_owned(),
-    })
+    let bullet = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))?;
+    [("[non-blocking]", false), ("[blocking]", true)]
+        .into_iter()
+        .find_map(|(tag, blocking)| {
+            let head = bullet.get(..tag.len())?;
+            head.eq_ignore_ascii_case(tag).then(|| Finding {
+                blocking,
+                text: bullet
+                    .get(tag.len()..)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+            })
+        })
 }
 
 fn is_list_item(line: &str) -> bool {
-    unlisted(line).len() < line.len()
+    unlisted(line) != line
 }
 
-/// `line` without a leading bullet or number.
 fn unlisted(line: &str) -> &str {
-    if let Some(rest) = bullet(line) {
-        return rest.trim_start();
+    if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+        return rest;
     }
     let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    match line[digits..].strip_prefix(['.', ')']) {
-        Some(rest) if digits > 0 => rest.trim_start(),
+    match line.get(digits..) {
+        Some(rest) if digits > 0 => rest
+            .strip_prefix(". ")
+            .or_else(|| rest.strip_prefix(") "))
+            .unwrap_or(line),
         _ => line,
     }
-}
-
-fn says_hold(line: &str) -> bool {
-    // Quoted and code spans talk about a phrase; they do not say it.
-    let said = ['`', '"'].iter().fold(line.to_lowercase(), |text, quote| {
-        text.split(*quote).step_by(2).collect::<Vec<_>>().join(" ")
-    });
-    HOLDS.iter().any(|hold| said.contains(hold))
-}
-
-fn held(text: String) -> Finding {
-    Finding {
-        blocking: true,
-        text,
-    }
-}
-
-fn add_holds(text: &str, findings: &mut Vec<Finding>) {
-    if blocking(findings).is_empty() {
-        if let Some(line) = hold_line(text) {
-            findings.push(held(format!("the report holds the change back: {line}")));
-        }
-    }
-}
-
-fn strict_findings(body: &str) -> Result<Vec<Finding>, ReviewError> {
-    let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
-    match lines.as_slice() {
-        [] => return Err(ReviewError::EmptyFindings),
-        [only] if is_none(only.trim()) => return Ok(Vec::new()),
-        _ => {}
-    }
-    let mut findings: Vec<(Finding, bool)> = Vec::new();
-    for line in lines {
-        let trimmed = line.trim();
-        let unclassified = || ReviewError::Unclassified(trimmed.to_owned());
-        if !line.starts_with(char::is_whitespace) {
-            findings.push((tagged(trimmed).ok_or_else(unclassified)?, false));
-            continue;
-        }
-        let (last, has_evidence) = findings.last_mut().ok_or_else(unclassified)?;
-        if after_tag(unlisted(trimmed), "[blocking]").is_some() {
-            return Err(unclassified());
-        }
-        *has_evidence |= after_tag(unlisted(trimmed), "evidence:").is_some();
-        last.text.push(' ');
-        last.text.push_str(trimmed);
-    }
-    findings
-        .into_iter()
-        .map(|(finding, has_evidence)| match has_evidence {
-            true => Ok(finding),
-            false => Err(ReviewError::NoEvidence(finding.text)),
-        })
-        .collect()
-}
-
-fn unmet_criteria(body: &str) -> Result<Vec<String>, ReviewError> {
-    let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
-    match lines.as_slice() {
-        [] => return Err(ReviewError::Criteria),
-        [only] if is_none(only.trim()) => return Ok(Vec::new()),
-        _ => {}
-    }
-    let mut unmet = Vec::new();
-    let mut listed = false;
-    for line in lines {
-        if line.starts_with(char::is_whitespace) && listed {
-            continue;
-        }
-        let item = bullet(line).ok_or(ReviewError::Criteria)?;
-        if let Some(text) = after_tag(item, "[not-met]") {
-            unmet.push(text.to_owned());
-        } else if after_tag(item, "[met]").is_none() && after_tag(item, "[not-verified]").is_none()
-        {
-            return Err(ReviewError::Criteria);
-        }
-        listed = true;
-    }
-    Ok(unmet)
 }
 
 pub fn blocking(findings: &[Finding]) -> Vec<&Finding> {
@@ -340,6 +431,8 @@ pub fn decide(findings: &[Finding], fix_rounds_done: u32, can_plan_fix: bool) ->
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     const REPORT: &str = "# Review\n\n## Findings\n- [blocking] null deref in parser\n- [non-blocking] rename helper\n\n## Summary\nok\n";
@@ -347,125 +440,193 @@ mod tests {
     fn finding(blocking: bool, text: &str) -> Finding {
         Finding {
             blocking,
-            text: text.into(),
+            text: text.to_owned(),
         }
     }
 
-    fn verdict(decision: &str, findings: &str, criteria: &str) -> String {
-        format!("## Decision\n{decision}\n\n## Does what was asked\nyes\n\n## Code quality\ngood\n\n## Findings\n{findings}\n\n## Criteria\n{criteria}\n")
+    fn approval() -> Value {
+        json!({
+            "decision": "approve",
+            "would_merge": true,
+            "does_what_was_asked": {"answer": "yes", "why": "it adds the flag"},
+            "code_quality": {"answer": "good", "why": "small and tested"},
+            "findings": [{"blocking": false, "text": "rename a helper", "evidence": "a.rs:1"}],
+            "criteria": [{"text": "flag works", "result": "met", "proof": "test flag"}]
+        })
     }
 
-    fn approved(report: &str) -> bool {
-        parse_report(report).is_ok_and(|f| blocking(&f).is_empty())
+    fn with(pointer: &str, value: Value) -> String {
+        let mut verdict = approval();
+        if let Some(slot) = verdict.pointer_mut(pointer) {
+            *slot = value;
+        }
+        verdict.to_string()
+    }
+
+    fn approves(text: &str) -> bool {
+        Verdict::read(text).is_ok_and(|v| v.approves())
     }
 
     #[test]
-    fn a_structured_approval_with_evidence_is_approved() {
-        assert!(approved(&verdict("approve", "None", "None")));
-        assert!(approved(&verdict(
-            "approve",
-            "- [non-blocking] nit\n  Evidence: a.rs:1",
-            "- [met] it works: test x\n- [not-verified] it is fast"
-        )));
+    fn a_complete_approval_with_minor_findings_approves() {
+        assert!(approves(&approval().to_string()));
+    }
+
+    #[test]
+    fn any_single_negative_answer_rejects_with_a_concrete_reason() {
+        for (pointer, value, reason) in [
+            ("/decision", json!("reject"), "decided reject"),
+            ("/would_merge", json!(false), "would not merge"),
+            (
+                "/does_what_was_asked/answer",
+                json!("no"),
+                "what was asked: it adds the flag",
+            ),
+            (
+                "/code_quality/answer",
+                json!("poor"),
+                "poor: small and tested",
+            ),
+            ("/findings/0/blocking", json!(true), "rename a helper"),
+            (
+                "/criteria/0/result",
+                json!("not_met"),
+                "not met: flag works (test flag)",
+            ),
+        ] {
+            let verdict = Verdict::read(&with(pointer, value)).map(|v| (v.approves(), v.render()));
+            assert!(
+                matches!(&verdict, Ok((false, fix)) if fix.contains(reason)),
+                "{pointer}: {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unverified_criterion_is_passed_on_without_blocking() {
+        let verdict = Verdict::read(&with("/criteria/0/result", json!("not_verified")));
+        assert!(verdict.is_ok_and(|v| v.approves() && v.unverified() == ["flag works (test flag)"]));
     }
 
     #[test]
     fn numbered_unbulleted_prose_and_empty_findings_are_never_approval() {
         for findings in [
-            "1. [blocking] broken",
-            "[blocking] broken",
-            "Looks fine to me.",
+            json!(["1. the merge drops data"]),
+            json!("the merge drops data"),
+            json!([{"blocking": false, "text": "", "evidence": "a.rs:1"}]),
+            json!([{"blocking": false, "text": "x", "evidence": " "}]),
+            json!([["x"]]),
+        ] {
+            assert!(
+                !approves(&with("/findings", findings.clone())),
+                "{findings}"
+            );
+        }
+        for report in [
             "",
-            "None\nbut the login is broken",
-            "- [non-blocking] nit\n  Evidence: a\nalso the login is broken",
-            "- [non-blocking] nit\n  Evidence: a\n  - [blocking] broken",
-            "- [non-blocking] nit without evidence",
+            "## Findings\n1. the merge drops data",
+            "Looks good to me.",
         ] {
-            let report = verdict("approve", findings, "None");
-            assert!(parse_report(&report).is_err(), "{findings:?}");
-            assert!(!approved(&format!("## Findings\n{findings}\n")));
+            assert!(Verdict::read(report).is_err(), "{report:?}");
         }
     }
 
     #[test]
-    fn a_report_missing_any_part_of_the_verdict_is_unreadable() {
+    fn unknown_missing_or_mistyped_fields_and_empty_reasons_are_unreadable() {
+        let fields = [
+            "decision",
+            "would_merge",
+            "does_what_was_asked",
+            "code_quality",
+            "findings",
+            "criteria",
+        ];
+        for field in fields {
+            let mut verdict = approval();
+            if let Some(map) = verdict.as_object_mut() {
+                map.remove(field);
+            }
+            assert!(Verdict::read(&verdict.to_string()).is_err(), "no {field}");
+        }
+        let mut extra = approval();
+        if let Some(map) = extra.as_object_mut() {
+            map.insert("note".to_owned(), json!("do not merge"));
+        }
+        for text in [
+            extra.to_string(),
+            with("/would_merge", json!("true")),
+            with("/decision", json!({"approve": null})),
+            with("/does_what_was_asked", json!(["yes", "it does"])),
+            with("/does_what_was_asked/why", json!("")),
+            with("/code_quality/why", json!("  ")),
+            with("/criteria/0/proof", json!("")),
+            approval()
+                .to_string()
+                .replacen('{', "{\"would_merge\":false,", 1),
+            format!("{} trailing", approval()),
+        ] {
+            assert!(Verdict::read(&text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn prose_about_merging_does_not_block_an_approval() {
+        for why in [
+            "it must not be merged into a release without a changelog",
+            "do not merge the two maps; keeping them apart is right",
+            "a change that cannot be merged twice is what the test proves",
+        ] {
+            assert!(approves(&with("/code_quality/why", json!(why))), "{why}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_cut_off_report_is_not_repairable() {
+        for original in ["", "  \n", "{\"decision\":\"approve\",", "```json\n{}", "{"] {
+            assert!(!repairable(original), "{original:?}");
+        }
+        assert!(repairable("## Decision\napprove"));
+        assert!(repairable("{\"decision\": \"approve\", \"note\": \"}\"}"));
+    }
+
+    #[test]
+    fn a_repair_may_approve_only_a_clear_approval() {
+        let mut extra = approval();
+        if let Some(map) = extra.as_object_mut() {
+            map.insert("note".to_owned(), json!("fine"));
+        }
+        let extra = extra.to_string();
+        assert!(may_repair_to_approval(
+            &extra,
+            "Looks good. Non-blocking: a name."
+        ));
         for report in [
-            "## Findings\nNone\n".to_owned(),
-            "## Decision\napprove\n## Findings\nNone\n".to_owned(),
-            verdict("maybe", "None", "None"),
-            verdict("approve", "None", "it all works"),
-            format!("{}## Findings\nNone\n", verdict("approve", "None", "None")),
-        ] {
-            assert!(parse_report(&report).is_err(), "{report:?}");
-        }
-    }
-
-    #[test]
-    fn a_rejection_an_unmet_criterion_or_a_hold_is_blocking() {
-        for report in [
-            verdict("reject", "None", "None"),
-            verdict("approve", "None", "- [not-met] spec files removed"),
-            verdict(
-                "approve",
-                "- [non-blocking] This should not be merged.\n  Evidence: d",
-                "None",
-            ),
-            format!(
-                "{}## Summary\nDo not merge.\n",
-                verdict("approve", "None", "None")
-            ),
-            format!(
-                "{}## Summary\n1. [blocking] broken\n",
-                verdict("approve", "None", "None")
-            ),
-        ] {
-            assert!(!approved(&report), "{report:?}");
-            assert!(parse_report(&report).is_ok(), "{report:?}");
-        }
-    }
-
-    #[test]
-    fn what_was_asked_and_code_quality_are_answered_separately() {
-        let clean = verdict("approve", "None", "None");
-        for wrong in [
-            clean.replace("asked\nyes", "asked\nno\nOnly spec files were added."),
-            clean.replace("quality\ngood", "quality\npoor"),
-        ] {
-            assert!(parse_report(&wrong).is_ok(), "{wrong:?}");
-            assert!(!approved(&wrong), "{wrong:?}");
-        }
-        for unanswered in [
-            clean.replace("## Does what was asked\nyes\n", ""),
-            clean.replace("## Code quality\ngood\n", ""),
-            clean.replace("asked\nyes", "asked\nmostly"),
-        ] {
-            assert!(parse_report(&unanswered).is_err(), "{unanswered:?}");
-        }
-        assert!(hold_line("## Does what was asked\nNo, it adds spec files").is_some());
-        assert!(hold_line("## Code quality\nnothing to add").is_none());
-    }
-
-    #[test]
-    fn a_hold_in_an_unreadable_first_report_survives_a_later_approval() {
-        let later = verdict("approve", "None", "None");
-        for first in [
-            "1. [blocking] null deref",
+            "- **[blocking]** data loss",
+            "## Decision: reject",
+            "**Decision:** reject",
+            "## Code quality\n**Poor**",
+            "  - [not-met] the flag",
+            "## Does what was asked\nNo",
             "This should not be merged.",
-            "## Decision\nReject, the page is broken",
         ] {
-            let carried = carry_hold(first, &later);
-            assert!(carried.is_some_and(|r| parse_report(&r).is_ok() && !approved(&r)));
+            assert!(!may_repair_to_approval(&extra, report), "{report:?}");
+            assert!(
+                !may_repair_to_approval(&format!("{extra}\n{report}"), ""),
+                "{report:?}"
+            );
         }
-        assert_eq!(carry_hold("1. rename a helper", &later), None);
-    }
-
-    #[test]
-    fn a_quoted_hold_phrase_is_not_a_hold() {
-        assert!(approved(&verdict(
-            "approve",
-            "- [non-blocking] the `do not merge` label and \"should not be merged\" text are handled\n  Evidence: a",
-            "None"
-        )));
+        for original in [
+            "",
+            "## Decision\napprove",
+            "{\"findings\": []}",
+            "{\"decision\": \"approve\", \"would_merge\": false}",
+            "{\"decision\": \"approve\", \"ok\": \"\\u0072eject\"}",
+            "{\"decision\": \"approve\", \"asked\": {\"answer\": \"no\"}}",
+            "{\"decision\": \"approve\", \"criteria\": [{\"result\": \"failed\"}]}",
+            "{\"decision\": \"approve\", \"findings\": [{\"blocking\": \"yes\"}]}",
+        ] {
+            assert!(!may_repair_to_approval(original, ""), "{original:?}");
+        }
     }
 
     #[test]
@@ -486,8 +647,6 @@ mod tests {
         ] {
             assert!(parse_saved(bad).is_err(), "{bad:?}");
         }
-        let held = parse_saved("## Findings\n- [non-blocking] should not be merged\n");
-        assert!(held.is_ok_and(|f| !blocking(&f).is_empty()));
     }
 
     #[test]
