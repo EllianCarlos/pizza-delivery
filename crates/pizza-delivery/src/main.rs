@@ -685,7 +685,12 @@ fn run(cli: Cli) -> ProcessExitCode {
         Some(Command::BackfillUsage { ledger, data_dir }) => {
             let data_dir = data_dir.unwrap_or_else(|| config.data_dir.clone());
             let ledger = ledger.unwrap_or_else(|| config.db_path());
-            match backfill::run(&config, &ledger, &data_dir) {
+            // The routing file says which adapter reads each agent's output.
+            match config
+                .load_routing()
+                .map_err(anyhow::Error::from)
+                .and_then(|c| backfill::run(&c, &ledger, &data_dir))
+            {
                 Ok(()) => exit(ExitCode::Success),
                 Err(e) => {
                     eprintln!("error: {e:#}");

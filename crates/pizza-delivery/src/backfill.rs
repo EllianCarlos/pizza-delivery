@@ -102,3 +102,73 @@ pub fn run(config: &Config, ledger: &Path, data_dir: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pizza_delivery_core::id::JobId;
+    use pizza_delivery_core::store::NewJob;
+    use pizza_delivery_core::{JobState, Priority};
+
+    const RAW: &str =
+        "{\"type\":\"result\",\"modelUsage\":{\"m\":{\"inputTokens\":4,\"outputTokens\":6}}}\n";
+
+    #[test]
+    fn a_finished_job_is_corrected_once_from_its_saved_output() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        std::fs::write(dir.path().join("raw"), RAW)?;
+        let mut store = SqliteStore::open(&dir.path().join("l.db"))?;
+        let job = JobId::new("J1");
+        store.enqueue_job(NewJob {
+            id: job.clone(),
+            event_id: "E0".to_owned(),
+            prompt: "p".to_owned(),
+            repo: None,
+            priority: Priority::Normal,
+            follow_up: None,
+            options: None,
+            submitted_at_ms: 0,
+        })?;
+        let payloads = [
+            EventPayload::AgentInvoked {
+                agent: "claude".to_owned(),
+                template: "implement".to_owned(),
+                version: 1,
+                prompt_sha256: String::new(),
+            },
+            EventPayload::ArtifactRecorded {
+                kind: "raw-output".to_owned(),
+                path: "raw".to_owned(),
+                sha256: format!("{:x}", Sha256::digest(RAW)),
+            },
+            EventPayload::AgentFinished {
+                usage: Default::default(),
+            },
+        ];
+        for (n, payload) in payloads.into_iter().enumerate() {
+            store.append_event(NewEvent {
+                id: format!("E{}", n + 1),
+                job_id: job.clone(),
+                stage_id: Some("S1".to_owned()),
+                ts_ms: 0,
+                actor: Actor::Daemon,
+                payload,
+            })?;
+        }
+        store.append_event(NewEvent {
+            id: "E9".to_owned(),
+            job_id: job.clone(),
+            stage_id: None,
+            ts_ms: 0,
+            actor: Actor::Daemon,
+            payload: EventPayload::JobCompleted {},
+        })?;
+        let routing = RoutingConfig::builtin("claude");
+        let mut run = || backfill(&mut store, dir.path(), &routing, 1, &|| "F1".to_owned());
+
+        assert_eq!(run()?["claude"].corrected, 1);
+        assert_eq!(run()?["claude"].unchanged, 1);
+        assert_eq!(store.list_jobs()?[0].state, JobState::Completed);
+        Ok(())
+    }
+}

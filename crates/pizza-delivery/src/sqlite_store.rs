@@ -473,7 +473,9 @@ impl Store for SqliteStore {
                 }
                 _ => false,
             };
-            if let (Some(state), false) = (finished, clears_live_lease) {
+            // Nor is a usage correction a run's write: it restates history.
+            let corrects = matches!(event.payload, EventPayload::UsageBackfilled { .. });
+            if let (Some(state), false) = (finished, clears_live_lease || corrects) {
                 return Err(StoreError::Fenced(format!(
                     "{} for stage {} of {} job {}",
                     event.payload.kind(),
