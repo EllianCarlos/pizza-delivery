@@ -277,11 +277,15 @@ impl Agent for Parked {
 }
 
 fn parked(rig: &mut Rig) -> (Receiver<()>, Sender<()>) {
+    parked_with(rig, vec![good(), good()])
+}
+
+fn parked_with(rig: &mut Rig, scripts: Vec<Script>) -> (Receiver<()>, Sender<()>) {
     let (started_tx, started_rx) = channel();
     let (release_tx, release_rx) = channel();
     let inner = FakeAgent {
         tag: "claude".into(),
-        scripts: Mutex::new(vec![good(), good()].into()),
+        scripts: Mutex::new(scripts.into()),
         egress: Arc::clone(&rig.egress),
         prompts: Arc::clone(&rig.prompts),
     };
@@ -454,6 +458,84 @@ fn a_first_attempt_cannot_settle_append_or_release_for_the_second_under_one_daem
         first.join().map_err(|_| anyhow!("worker panicked"))??;
         assert_eq!(rig.timeline()?.len(), before, "the first attempt wrote");
         assert_eq!(live_leases(&rig)?, 1);
+
+        release.send(())?;
+        second.join().map_err(|_| anyhow!("worker panicked"))??;
+        assert_eq!(count(&rig, "stage-succeeded")?, 1);
+        Ok(())
+    })
+}
+
+/// Holds a worker between requeueing its stage and releasing its lease, the
+/// only place it asks for an id after `stage-retried` is in the ledger.
+struct RetryGap<'a> {
+    rig: &'a Rig,
+    reached: Mutex<Sender<()>>,
+    resume: Mutex<Receiver<()>>,
+    passed: AtomicBool,
+}
+
+impl Env for RetryGap<'_> {
+    fn now_ms(&self) -> i64 {
+        self.rig.env.now_ms()
+    }
+
+    fn new_ulid(&self) -> String {
+        let requeued = self.rig.store.try_lock().is_ok_and(|store| {
+            store.read_timeline(&JobId::new("J1")).is_ok_and(|events| {
+                events
+                    .iter()
+                    .any(|e| matches!(e.payload, EventPayload::StageRetried { .. }))
+            })
+        });
+        if requeued && !self.passed.swap(true, Ordering::SeqCst) {
+            // A closed channel means the test already failed: carry on.
+            let _ = self.reached.lock().map(|tx| tx.send(()));
+            let _ = self.resume.lock().map(|rx| rx.recv());
+        }
+        self.rig.env.new_ulid()
+    }
+}
+
+#[test]
+fn a_release_with_an_old_token_leaves_the_new_lease_untouched() -> Result<()> {
+    let mut rig = Rig::new(vec![])?;
+    rig.config.heartbeat_ms = 3_600_000;
+    let (started, release) = parked_with(&mut rig, vec![bad_handoff(), good()]);
+    let (reached_tx, reached) = channel();
+    let (resume, resume_rx) = channel();
+    let gap = RetryGap {
+        rig: &rig,
+        reached: Mutex::new(reached_tx),
+        resume: Mutex::new(resume_rx),
+        passed: AtomicBool::new(false),
+    };
+    let holder_of_job = || -> Result<Option<String>> {
+        let lease = rig.with_store(|s| s.lease_of_job(&JobId::new("J1")))?;
+        Ok(lease.map(|l| l.holder))
+    };
+
+    std::thread::scope(|scope| -> Result<()> {
+        // Owned here so a failed assertion drops them and frees the threads.
+        let (release, resume) = (release, resume);
+        let first = scope.spawn(|| {
+            let worker = Worker {
+                env: &gap,
+                ..rig.worker()
+            };
+            worker.run_once()
+        });
+        started.recv()?;
+        release.send(())?;
+        reached.recv()?;
+        let second = scope.spawn(|| rig.worker().run_once());
+        started.recv()?;
+        let new_lease = holder_of_job()?;
+        assert!(new_lease.is_some());
+
+        resume.send(())?;
+        first.join().map_err(|_| anyhow!("worker panicked"))??;
+        assert_eq!(holder_of_job()?, new_lease);
 
         release.send(())?;
         second.join().map_err(|_| anyhow!("worker panicked"))??;
