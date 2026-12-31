@@ -104,7 +104,22 @@ impl Worker<'_> {
         };
         let extra = match outcome {
             Ok(extra) => extra,
-            Err(reason) => return Ok(Verdict::Retry(RetryCause::InvalidHandoff, reason)),
+            Err(reason) => {
+                // Set only once a report has been kept for repair.
+                let unreadable = claimed.name == "review"
+                    && self
+                        .config
+                        .data_dir
+                        .join(&run.relative)
+                        .join("review-first.md")
+                        .exists();
+                let cause = if unreadable {
+                    RetryCause::ReviewFormat
+                } else {
+                    RetryCause::InvalidHandoff
+                };
+                return Ok(Verdict::Retry(cause, reason));
+            }
         };
         self.append(
             &claimed.job.id,
@@ -194,11 +209,31 @@ impl Worker<'_> {
         run: &StageRun,
     ) -> Result<Result<Vec<Feedback>, String>> {
         let rel = run.relative.join("review.md");
-        let Some(report) = self.read_data(&rel.to_string_lossy()) else {
+        let first_rel = run.relative.join("review-first.md");
+        let first = self.read_data(&first_rel.to_string_lossy());
+        let report = self.read_data(&rel.to_string_lossy());
+        if report.is_none() && first.is_none() {
             return Ok(Err("invalid review: agent wrote no review.md".to_owned()));
-        };
+        }
+        let report = report.unwrap_or_default();
         if let Err(e) = review::parse_report(&report) {
+            if first.is_none() {
+                // Moved aside so a later attempt cannot pass off as its own.
+                std::fs::rename(
+                    self.config.data_dir.join(&rel),
+                    self.config.data_dir.join(&first_rel),
+                )?;
+                self.record_artifact(
+                    &claimed.job.id,
+                    &claimed.stage_id,
+                    "review-first-report",
+                    &first_rel,
+                )?;
+            }
             return Ok(Err(format!("invalid review: {e}")));
+        }
+        if let Some(held) = first.and_then(|first| review::carry_hold(&first, &report)) {
+            std::fs::write(self.config.data_dir.join(&rel), held)?;
         }
         self.record_artifact(&claimed.job.id, &claimed.stage_id, "review-report", &rel)?;
         Ok(Ok(Vec::new()))
@@ -208,6 +243,7 @@ impl Worker<'_> {
         let report = self
             .read_data(&run.relative.join("review.md").to_string_lossy())
             .unwrap_or_default();
+        // accept_review only lets a readable report through to here.
         let findings = review::parse_report(&report).unwrap_or_default();
         let events = self.with_store(|s| s.read_timeline(&claimed.job.id))?;
         let added = vec![

@@ -151,6 +151,93 @@ fn a_review_that_still_has_blocking_findings_does_not_merge() -> Result<()> {
     Ok(())
 }
 
+fn reviewing(report: &'static str) -> Script {
+    Script {
+        review: Some(report),
+        ..good_review()
+    }
+}
+
+/// Runs implement, review and ship with `reports` as the successive review
+/// stage attempts.
+fn run_with_reports(reports: &[&'static str]) -> Result<Rig> {
+    let scripts = std::iter::once(good())
+        .chain(reports.iter().map(|r| reviewing(r)))
+        .collect();
+    let rig = Rig::new(scripts)?;
+    plan_of(&rig, &["implement", "review", "ship"])?;
+    for _ in 0..8 {
+        // Scripts run out on purpose once the job should have stopped.
+        let _ = rig.worker().tick();
+    }
+    Ok(rig)
+}
+
+fn first_report(rig: &Rig) -> Result<String> {
+    let path = rig
+        .config
+        .data_dir
+        .join("jobs/J1/stages/2-review/review-first.md");
+    Ok(std::fs::read_to_string(path)?)
+}
+
+const NUMBERED: &str = "## Findings\n1. the login page is broken\n";
+const PROSE: &str = "## Findings\nThis looks risky to me.\n";
+const REPAIR_MARKER: &str = "Rewrite the report";
+
+#[test]
+fn a_badly_formatted_review_is_repaired_and_the_first_report_is_kept() -> Result<()> {
+    let rig = run_with_reports(&[NUMBERED, APPROVED])?;
+
+    let prompts = acquire(&rig.prompts, "prompts")?.clone();
+    assert!(prompts[2].contains(REPAIR_MARKER));
+    assert!(prompts[2].contains("the login page is broken"));
+    assert_eq!(first_report(&rig)?, NUMBERED);
+    assert_eq!(acquire(&rig.git.merges, "merges")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_failed_repair_gets_one_new_review_and_then_the_stage_fails() -> Result<()> {
+    let rig = run_with_reports(&[NUMBERED, PROSE, "", APPROVED])?;
+
+    let prompts = acquire(&rig.prompts, "prompts")?.clone();
+    assert_eq!(prompts.len(), 4);
+    assert!(prompts[2].contains(REPAIR_MARKER));
+    assert!(!prompts[3].contains(REPAIR_MARKER));
+    assert_eq!(first_report(&rig)?, NUMBERED);
+    assert!(acquire(&rig.git.merges, "merges")?.is_empty());
+    assert!(rig
+        .timeline()?
+        .iter()
+        .any(|e| matches!(e.payload, EventPayload::JobFailed { .. })));
+    Ok(())
+}
+
+#[test]
+fn a_repair_cannot_approve_what_the_first_report_held_back() -> Result<()> {
+    let rig = run_with_reports(&["## Findings\n1. [blocking] null deref\n", APPROVED])?;
+
+    assert!(acquire(&rig.git.merges, "merges")?.is_empty());
+    assert!(fold_stages(&rig.timeline()?)
+        .iter()
+        .any(|s| s.name == "fix"));
+    Ok(())
+}
+
+#[test]
+fn a_report_saying_the_change_should_not_be_merged_is_not_approval() -> Result<()> {
+    let rig = run_with_reports(&[
+        "## Decision\napprove\n\n## Findings\n- [non-blocking] only spec files; this should not be merged\n  Evidence: diff\n\n## Criteria\nNone\n",
+    ])?;
+
+    assert!(acquire(&rig.git.merges, "merges")?.is_empty());
+    assert!(fold_stages(&rig.timeline()?)
+        .iter()
+        .any(|s| s.name == "fix"));
+    Ok(())
+}
+
 fn parent_audit(pr_url: Option<&str>) -> EventPayload {
     EventPayload::SandboxAudit {
         profile_hash: "daemon-ship".into(),

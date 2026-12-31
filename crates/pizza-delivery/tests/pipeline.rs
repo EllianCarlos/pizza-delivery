@@ -3,8 +3,8 @@ mod harness;
 use harness::{Harness, LedgerRow, TestResult};
 
 const BLOCKING: &str =
-    "## Findings\n- [blocking] null deref in parser\n- [non-blocking] rename helper\n";
-const CLEAN: &str = "## Findings\nNone\n";
+    "## Decision\nreject\n\n## Findings\n- [blocking] null deref in parser\n  Evidence: parser.rs:1\n- [non-blocking] rename helper\n  Evidence: parser.rs:2\n\n## Criteria\nNone\n";
+const CLEAN: &str = "## Decision\napprove\n\n## Findings\nNone\n\n## Criteria\nNone\n";
 const SPEC: &str =
     "## Problem\np\n\n## Solution\ns\n\n## Acceptance criteria\n- a\n\n## Seams\n- cli\n";
 const GOOD_TICKETS: &[(&str, &str)] = &[
@@ -322,10 +322,10 @@ fn agent_invoked_events_carry_template_name_version_and_prompt_hash() -> TestRes
         .collect();
     assert_eq!(templates, vec!["disambiguate", "implement", "review"]);
     for row in &invoked {
-        let expected = if row.payload["template"] == "disambiguate" {
-            1
-        } else {
-            2
+        let expected = match row.payload["template"].as_str() {
+            Some("disambiguate") => 1,
+            Some("review") => 3,
+            _ => 2,
         };
         assert_eq!(row.payload["version"], expected);
         assert!(row.payload["prompt_sha256"]

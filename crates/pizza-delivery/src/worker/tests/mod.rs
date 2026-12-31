@@ -348,10 +348,13 @@ fn good() -> Script {
     }
 }
 
+const APPROVED: &str = "## Decision\napprove\n\n## Findings\n- [non-blocking] nit\n  Evidence: a.rs:1\n\n## Criteria\nNone\n";
+const REJECTED: &str = "## Decision\nreject\n\n## Findings\n- [blocking] broken\n  Evidence: a.rs:1\n\n## Criteria\nNone\n";
+
 fn good_review() -> Script {
     Script {
         handoff: Some(HANDOFF),
-        review: Some("## Findings\n\n- [non-blocking] nit\n"),
+        review: Some(APPROVED),
         stdout: OK_RESULT,
         ..Script::default()
     }
@@ -360,7 +363,7 @@ fn good_review() -> Script {
 fn blocking_review() -> Script {
     Script {
         handoff: Some(HANDOFF),
-        review: Some("## Findings\n\n- [blocking] broken\n"),
+        review: Some(REJECTED),
         stdout: OK_RESULT,
         ..Script::default()
     }

@@ -65,8 +65,22 @@ impl Worker<'_> {
         });
         let inherited = self.earlier_assumptions(&events, &claimed.stage_id);
         let artifact_dir = self.config.data_dir.join(&run.relative);
-        Ok(render(
+        // After an unreadable review, one attempt only rewrites the first report.
+        let unreadable = retry_history(&events, &claimed.stage_id)
+            .iter()
+            .filter(|c| **c == RetryCause::ReviewFormat)
+            .count();
+        let first = (claimed.name == "review" && unreadable == 1)
+            .then(|| run.relative.join("review-first.md"))
+            .and_then(|path| self.read_data(&path.to_string_lossy()));
+        let template = match first {
+            Some(_) => "review-repair",
+            None => &claimed.name,
+        };
+        let report = first.clone().or(report);
+        Ok(pizza_delivery_core::prompt::render_template(
             &self.templates(),
+            template,
             &Vars {
                 job: claimed.job.id.as_str(),
                 stage: &claimed.name,

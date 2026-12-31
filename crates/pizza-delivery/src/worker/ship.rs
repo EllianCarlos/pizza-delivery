@@ -220,7 +220,7 @@ impl Worker<'_> {
         let Some(text) = report.and_then(|path| self.read_data(&path)) else {
             return Err("no review report was recorded".to_owned());
         };
-        match review::parse_report(&text) {
+        match review::parse_saved(&text) {
             Ok(findings) if review::blocking(&findings).is_empty() => Ok(()),
             Ok(_) => Err("the final review still has blocking findings".to_owned()),
             Err(e) => Err(format!("the review report is invalid: {e}")),

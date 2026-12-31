@@ -13,7 +13,7 @@ fn calibration(auto_at: u8) -> String {
     )
 }
 
-const EMBEDDED: [(&str, &str); 7] = [
+const EMBEDDED: [(&str, &str); 8] = [
     ("disambiguate", include_str!("../prompts/disambiguate.md")),
     ("spec", include_str!("../prompts/spec.md")),
     ("investigate", include_str!("../prompts/investigate.md")),
@@ -21,6 +21,7 @@ const EMBEDDED: [(&str, &str); 7] = [
     ("implement", include_str!("../prompts/implement.md")),
     ("fix", include_str!("../prompts/fix.md")),
     ("review", include_str!("../prompts/review.md")),
+    ("review-repair", include_str!("../prompts/review-repair.md")),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -157,7 +158,12 @@ fn inherited_block(vars: &Vars<'_>) -> String {
 }
 
 pub fn render(templates: &Templates, vars: &Vars<'_>) -> Option<Rendered> {
-    let template = templates.get(vars.stage)?;
+    render_template(templates, vars.stage, vars)
+}
+
+/// Renders a stage with a template other than the one named after it.
+pub fn render_template(templates: &Templates, name: &str, vars: &Vars<'_>) -> Option<Rendered> {
+    let template = templates.get(name)?;
     let body = format!(
         "{}{}",
         substitute(&template.body, vars).trim_end(),
@@ -277,7 +283,7 @@ mod tests {
         let prompt = render_stage("review");
         assert_eq!(
             prompt.as_ref().map(|p| (p.template.as_str(), p.version)),
-            Some(("review", 2))
+            Some(("review", 3))
         );
         assert_eq!(
             prompt.as_ref().map(|p| p.prompt_sha256.clone()),

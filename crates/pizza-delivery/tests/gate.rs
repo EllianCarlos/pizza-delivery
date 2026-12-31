@@ -117,10 +117,10 @@ fn the_prompt_template_version_is_recorded() -> TestResult {
     let invoked = of_kind(&h, &id, "agent-invoked")?;
     assert!(!invoked.is_empty());
     assert!(invoked.iter().all(|p| p["version"]
-        == if p["template"] == "disambiguate" {
-            1
-        } else {
-            2
+        == match p["template"].as_str() {
+            Some("disambiguate") => 1,
+            Some("review") => 3,
+            _ => 2,
         }));
     Ok(())
 }

@@ -1,9 +1,32 @@
 ---
-version: 2
+version: 3
 ---
 Review the changes on the current branch against the task, the spec under {{spec_dir}} if one exists, and the repository conventions. Do not change code in this stage.
 
-Write the review report to {{artifact_dir}}/review.md with a `## Findings` section. List each finding as a bullet that starts with [blocking] (the change must not ship as is) or [non-blocking]. Write `None` when there are no findings. Add a `## Summary` section.
+Judge two things: whether the change does what the task asks, and whether the code is sound. A change you would not merge is a rejection with a [blocking] finding, never a remark in a note.
+
+Write the review report to {{artifact_dir}}/review.md with exactly these sections. It is read by a program: anything outside the format makes the review unreadable.
+
+## Decision
+approve or reject, the single word
+
+## Findings
+- [blocking] what is wrong and must be fixed before the change ships
+  Evidence: file and line, command output or quoted requirement
+- [non-blocking] what could be better
+  Evidence: ...
+
+Every finding is a `- ` bullet with its tag and an indented `Evidence:` line. Write `None` alone when there are no findings. No numbering and no prose in this section.
+
+## Criteria
+- [met] one acceptance criterion from the spec, tickets or task, and what proves it
+- [not-met] a criterion the change does not satisfy
+- [not-verified] a criterion you could not check
+
+List every acceptance criterion, or write `None` alone when there are none.
+
+## Summary
+A short account of the review.
 
 Job: {{job}}
 Stage: {{stage}}
