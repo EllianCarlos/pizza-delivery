@@ -19,7 +19,7 @@ use pizza_delivery_core::memorize::{
     parse_plan, prompt as memorize_prompt, should_memorize, Decision as MemoryDecision, Entry,
     Existing, Store as MemoryStore, ARTIFACT_KIND,
 };
-use pizza_delivery_core::prompt::{render, Rendered, Templates, Vars};
+use pizza_delivery_core::prompt::{Rendered, Templates, Vars};
 use pizza_delivery_core::quota::{fold_quota, QuotaStatus};
 use pizza_delivery_core::review::{self, Decision};
 use pizza_delivery_core::routing::{
@@ -621,6 +621,7 @@ mod record;
 mod shadow;
 mod ship;
 mod stage;
+mod verdicts;
 
 #[cfg(test)]
 mod tests;

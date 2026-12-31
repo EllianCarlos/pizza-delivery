@@ -151,6 +151,255 @@ fn a_review_that_still_has_blocking_findings_does_not_merge() -> Result<()> {
     Ok(())
 }
 
+fn reviewing(verdict: &'static str) -> Script {
+    Script {
+        review: Some(verdict),
+        ..good_review()
+    }
+}
+
+/// Runs implement, review and ship with `scripts` as the successive runs after
+/// the implementation.
+fn run_with_scripts(scripts: Vec<Script>) -> Result<Rig> {
+    let rig = Rig::new(std::iter::once(good()).chain(scripts).collect())?;
+    plan_of(&rig, &["implement", "review", "ship"])?;
+    tick_until_stopped(&rig);
+    Ok(rig)
+}
+
+fn tick_until_stopped(rig: &Rig) {
+    for _ in 0..8 {
+        // Scripts run out on purpose once the job should have stopped.
+        let _ = rig.worker().tick();
+    }
+}
+
+fn run_with_reports(verdicts: &[&'static str]) -> Result<Rig> {
+    run_with_scripts(verdicts.iter().map(|v| reviewing(v)).collect())
+}
+
+fn prompts(rig: &Rig) -> Result<Vec<String>> {
+    Ok(acquire(&rig.prompts, "prompts")?.clone())
+}
+
+fn merged(rig: &Rig) -> Result<bool> {
+    Ok(!acquire(&rig.git.merges, "merges")?.is_empty())
+}
+
+fn job_failed(rig: &Rig) -> Result<bool> {
+    Ok(rig
+        .timeline()?
+        .iter()
+        .any(|e| matches!(e.payload, EventPayload::JobFailed { .. })))
+}
+
+fn planned_a_fix(rig: &Rig) -> Result<bool> {
+    Ok(rig.kinds()?.contains(&"plan-amended"))
+}
+
+fn first_report(rig: &Rig) -> Result<String> {
+    let path = rig
+        .config
+        .data_dir
+        .join("jobs/J1/stages/2-review/review-first.json");
+    Ok(std::fs::read_to_string(path)?)
+}
+
+/// Approves, with a field the format does not have.
+const EXTRA_FIELD: &str = r#"{"decision":"approve","would_merge":true,"does_what_was_asked":{"answer":"yes","why":"it does"},"code_quality":{"answer":"good","why":"tidy"},"findings":[],"criteria":[],"note":"ok"}"#;
+/// Holds the change back, in the wrong format.
+const HELD_BACK: &str =
+    r#"{"decision":"reject","findings":["1. [blocking] the login page is broken"]}"#;
+const CUT_OFF: &str = r#"{"decision":"approve","findings":[{"blocking":"#;
+const REPAIR_MARKER: &str = "Rewrite it in that format";
+
+#[test]
+fn a_badly_formatted_review_is_repaired_and_the_first_report_is_kept() -> Result<()> {
+    let rig = run_with_reports(&[EXTRA_FIELD, APPROVED])?;
+
+    let prompts = prompts(&rig)?;
+    assert!(prompts[2].contains(REPAIR_MARKER));
+    assert!(prompts[2].contains(EXTRA_FIELD));
+    assert_eq!(first_report(&rig)?, EXTRA_FIELD);
+    assert!(merged(&rig)?);
+    Ok(())
+}
+
+#[test]
+fn a_failed_repair_gets_one_new_review_and_then_the_stage_fails() -> Result<()> {
+    let rig = run_with_reports(&[EXTRA_FIELD, "{}", "", APPROVED])?;
+
+    let prompts = prompts(&rig)?;
+    assert_eq!(prompts.len(), 4);
+    assert!(prompts[2].contains(REPAIR_MARKER));
+    assert!(!prompts[3].contains(REPAIR_MARKER));
+    assert!(prompts[3].contains(EXTRA_FIELD));
+    assert_eq!(first_report(&rig)?, EXTRA_FIELD);
+    assert!(!merged(&rig)? && job_failed(&rig)?);
+    Ok(())
+}
+
+#[test]
+fn an_empty_or_cut_off_report_is_reviewed_again_and_never_repaired() -> Result<()> {
+    for original in ["", CUT_OFF] {
+        let rig = run_with_reports(&[original, "", APPROVED])?;
+
+        let prompts = prompts(&rig)?;
+        assert_eq!(prompts.len(), 3, "{original:?}");
+        assert!(!prompts[2].contains(REPAIR_MARKER), "{original:?}");
+        assert!(!merged(&rig)? && job_failed(&rig)?, "{original:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_repair_cannot_approve_what_the_first_report_held_back() -> Result<()> {
+    let markdown = Script {
+        report: Some("**Decision:** reject"),
+        ..reviewing(EXTRA_FIELD)
+    };
+    for first in [reviewing(HELD_BACK), markdown] {
+        let rig = run_with_scripts(vec![first, reviewing(APPROVED), reviewing("")])?;
+
+        assert!(prompts(&rig)?[2].contains(REPAIR_MARKER));
+        assert!(!merged(&rig)? && job_failed(&rig)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_retry_that_writes_no_verdict_never_reads_the_earlier_one() -> Result<()> {
+    let no_handoff = Script {
+        handoff: None,
+        ..reviewing(APPROVED)
+    };
+    let nothing = || Script {
+        review: None,
+        ..good_review()
+    };
+    let rig = run_with_scripts(vec![no_handoff, nothing(), nothing()])?;
+
+    assert_eq!(prompts(&rig)?.len(), 4);
+    assert!(!merged(&rig)? && job_failed(&rig)?);
+    Ok(())
+}
+
+#[test]
+fn a_rejection_from_a_failed_attempt_outlives_a_later_approval() -> Result<()> {
+    let no_handoff = Script {
+        handoff: None,
+        ..reviewing(REJECTED)
+    };
+    let timed_out = Script {
+        timed_out: true,
+        ..reviewing(REJECTED)
+    };
+    for first in [no_handoff, timed_out] {
+        let rig = run_with_scripts(vec![first, reviewing(APPROVED)])?;
+
+        assert_eq!(first_report(&rig)?, REJECTED);
+        assert!(planned_a_fix(&rig)? && !merged(&rig)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_report_is_kept_and_repaired_even_without_a_handoff() -> Result<()> {
+    let no_handoff = Script {
+        handoff: None,
+        ..reviewing(HELD_BACK)
+    };
+    let rig = run_with_scripts(vec![no_handoff, reviewing(APPROVED), reviewing("")])?;
+
+    assert!(prompts(&rig)?[2].contains(REPAIR_MARKER));
+    assert_eq!(first_report(&rig)?, HELD_BACK);
+    assert!(!merged(&rig)?);
+    Ok(())
+}
+
+#[test]
+fn prose_about_merging_does_not_block_an_approval() -> Result<()> {
+    const PROSE: &str = r#"{"decision":"approve","would_merge":true,"does_what_was_asked":{"answer":"yes","why":"it must not be merged into a release, and is not"},"code_quality":{"answer":"good","why":"tidy"},"findings":[],"criteria":[{"text":"two records cannot be merged","result":"met","proof":"test"}]}"#;
+    let rig = run_with_reports(&[PROSE])?;
+
+    assert!(merged(&rig)?);
+    Ok(())
+}
+
+#[test]
+fn the_fix_stage_is_told_why_the_review_rejected_the_change() -> Result<()> {
+    const UNWILLING: &str = r#"{"decision":"approve","would_merge":false,"does_what_was_asked":{"answer":"yes","why":"it does"},"code_quality":{"answer":"good","why":"the migration drops a column"},"findings":[],"criteria":[]}"#;
+    let rig = run_with_scripts(vec![reviewing(UNWILLING), good()])?;
+
+    let fix = prompts(&rig)?[2].clone();
+    assert!(fix.contains("would not merge this change"), "{fix}");
+    assert!(fix.contains("the migration drops a column"), "{fix}");
+    assert!(!merged(&rig)?);
+    Ok(())
+}
+
+#[test]
+fn an_unverified_criterion_is_passed_on_without_blocking_the_merge() -> Result<()> {
+    const UNVERIFIED: &str = r#"{"decision":"approve","would_merge":true,"does_what_was_asked":{"answer":"yes","why":"it does"},"code_quality":{"answer":"good","why":"tidy"},"findings":[],"criteria":[{"text":"works on macOS","result":"not_verified","proof":"no mac here"}]}"#;
+    let rig = run_with_reports(&[UNVERIFIED])?;
+
+    assert!(merged(&rig)?);
+    assert!(rig
+        .timeline()?
+        .iter()
+        .any(|e| { format!("{:?}", e.payload).contains("could not verify: works on macOS") }));
+    Ok(())
+}
+
+#[test]
+fn the_repair_flow_carries_on_after_a_daemon_restart() -> Result<()> {
+    let rig = Rig::new(vec![
+        good(),
+        reviewing(HELD_BACK),
+        reviewing(APPROVED),
+        reviewing(""),
+    ])?;
+    plan_of(&rig, &["implement", "review", "ship"])?;
+    let restart = || -> Result<()> {
+        let reopened = SqliteStore::open(&rig.config.data_dir.join("l.db"))?;
+        *acquire(&rig.store, "store")? = Box::new(reopened);
+        Ok(())
+    };
+    for _ in 0..6 {
+        restart()?;
+        let _ = rig.worker().tick();
+    }
+
+    let prompts = prompts(&rig)?;
+    assert!(prompts[2].contains(REPAIR_MARKER));
+    assert!(prompts[2].contains("the login page is broken"));
+    assert!(!prompts[3].contains(REPAIR_MARKER));
+    assert!(!merged(&rig)? && job_failed(&rig)?);
+    Ok(())
+}
+
+#[test]
+fn a_review_saved_before_verdicts_still_decides_the_merge() -> Result<()> {
+    let rig = reviewed_rig()?;
+    run_reviewed(&rig)?;
+    for (saved, passes) in [
+        ("## Findings\n- [blocking] broken\n", false),
+        ("## Findings\n- [non-blocking] nit\n", true),
+    ] {
+        std::fs::write(rig.config.data_dir.join("saved.md"), saved)?;
+        rig.worker().record_file(
+            &JobId::new("J1"),
+            None,
+            "review-report",
+            Path::new("saved.md"),
+        )?;
+
+        let outcome = rig.worker().review_passed(&rig.timeline()?);
+        assert_eq!(outcome.is_ok(), passes, "{saved:?}: {outcome:?}");
+    }
+    Ok(())
+}
+
 fn parent_audit(pr_url: Option<&str>) -> EventPayload {
     EventPayload::SandboxAudit {
         profile_hash: "daemon-ship".into(),

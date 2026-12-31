@@ -126,8 +126,11 @@ fn artifacts_are_indexed_in_the_ledger_with_hashes_of_the_files_on_disk() -> Tes
             "raw-output",
             "handoff",
             "raw-output",
+            "review-first-report",
+            "review-first-report",
             "handoff",
             "review-report",
+            "review-verdict",
             "pr-body"
         ]
     );

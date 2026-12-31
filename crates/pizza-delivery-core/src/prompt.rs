@@ -13,7 +13,7 @@ fn calibration(auto_at: u8) -> String {
     )
 }
 
-const EMBEDDED: [(&str, &str); 7] = [
+const EMBEDDED: [(&str, &str); 8] = [
     ("disambiguate", include_str!("../prompts/disambiguate.md")),
     ("spec", include_str!("../prompts/spec.md")),
     ("investigate", include_str!("../prompts/investigate.md")),
@@ -21,6 +21,7 @@ const EMBEDDED: [(&str, &str); 7] = [
     ("implement", include_str!("../prompts/implement.md")),
     ("fix", include_str!("../prompts/fix.md")),
     ("review", include_str!("../prompts/review.md")),
+    ("review-repair", include_str!("../prompts/review-repair.md")),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -157,7 +158,12 @@ fn inherited_block(vars: &Vars<'_>) -> String {
 }
 
 pub fn render(templates: &Templates, vars: &Vars<'_>) -> Option<Rendered> {
-    let template = templates.get(vars.stage)?;
+    render_template(templates, vars.stage, vars)
+}
+
+/// Renders a stage with a template other than the one named after it.
+pub fn render_template(templates: &Templates, name: &str, vars: &Vars<'_>) -> Option<Rendered> {
+    let template = templates.get(name)?;
     let body = format!(
         "{}{}",
         substitute(&template.body, vars).trim_end(),
@@ -273,11 +279,18 @@ mod tests {
     }
 
     #[test]
+    fn the_review_prompt_keeps_minor_style_from_making_quality_poor() {
+        assert!(render_stage("review").is_some_and(|p| p.text.contains(
+            "Minor style remarks are non-blocking findings and do not make the code quality \"poor\""
+        )));
+    }
+
+    #[test]
     fn the_rendering_records_template_name_version_and_the_hash_of_the_text() {
         let prompt = render_stage("review");
         assert_eq!(
             prompt.as_ref().map(|p| (p.template.as_str(), p.version)),
-            Some(("review", 2))
+            Some(("review", 4))
         );
         assert_eq!(
             prompt.as_ref().map(|p| p.prompt_sha256.clone()),
