@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod access;
+pub mod factory;
 
 use std::error::Error;
 use std::fs;
@@ -111,6 +112,9 @@ impl Harness {
         let agent = root.path().join("fake-agent");
         fs::write(&agent, script)?;
         fs::set_permissions(&agent, fs::Permissions::from_mode(0o755))?;
+        let home = root.path().join("home");
+        fs::create_dir(&home)?;
+        fs::write(home.join(".gitconfig"), "[user]\nname = t\nemail = t@t\n")?;
         Ok(Self {
             root,
             env: Vec::new(),
@@ -196,8 +200,26 @@ impl Harness {
         Ok(repo.canonicalize()?)
     }
 
+    /// Keeps the developer's git setup out of a command and its children:
+    /// config, hooks, signing, templates and `GIT_*` variables.
+    fn isolate_git(&self, command: &mut Command) {
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let home = self.root.path().join("home");
+        command
+            .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("XDG_CONFIG_HOME", self.root.path().join("xdg"))
+            .env("HOME", home);
+    }
+
     pub fn vcs(&self, dir: &Path, args: &[&str]) -> TestResult<String> {
-        let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+        let mut command = Command::new("git");
+        self.isolate_git(&mut command);
+        let out = command.arg("-C").arg(dir).args(args).output()?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
         }
@@ -209,15 +231,17 @@ impl Harness {
         if let Some(routing) = &self.routing {
             command.env("PIZZA_DELIVERY_ROUTING", routing);
         }
+        // A test may put its own tools in `<root>/bin`; they win over the fakes.
         let path = format!(
-            "{}:{}",
+            "{}:{}:{}",
+            self.root.path().join("bin").display(),
             fake_gh_dir().display(),
             std::env::var("PATH").unwrap_or_default()
         );
+        self.isolate_git(&mut command);
         let out: Output = command
             .args(args)
             .env("PATH", path)
-            .env("XDG_CONFIG_HOME", self.root.path().join("xdg"))
             .env("PIZZA_DELIVERY_DATA_DIR", self.data_dir())
             .env("PIZZA_DELIVERY_HTTP_PORT", self.http_port.to_string())
             .env("PIZZA_DELIVERY_SOCKET", self.root.path().join("pd.sock"))
