@@ -17,6 +17,8 @@
 //! (`PIZZA_DELIVERY_LEASE_TTL_MS`), heartbeat every TTL/3 = 10 000 ms, and the
 //! heartbeat thread only runs while `agent.run` is in progress (stage.rs).
 
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use pizza_delivery_core::event::Actor;
@@ -275,11 +277,15 @@ impl Agent for Parked {
 }
 
 fn parked(rig: &mut Rig) -> (Receiver<()>, Sender<()>) {
+    parked_with(rig, vec![good(), good()])
+}
+
+fn parked_with(rig: &mut Rig, scripts: Vec<Script>) -> (Receiver<()>, Sender<()>) {
     let (started_tx, started_rx) = channel();
     let (release_tx, release_rx) = channel();
     let inner = FakeAgent {
         tag: "claude".into(),
-        scripts: Mutex::new(vec![good()].into()),
+        scripts: Mutex::new(scripts.into()),
         egress: Arc::clone(&rig.egress),
         prompts: Arc::clone(&rig.prompts),
     };
@@ -355,4 +361,440 @@ fn a_run_whose_lease_was_reaped_cannot_write_to_the_failed_job() -> Result<()> {
         );
         Ok(())
     })
+}
+
+/// An agent that runs a real process in its own group, as the real adapters
+/// do, and reports the signal that ended it.
+struct Sleeper {
+    spawned: Mutex<Sender<()>>,
+    go: Mutex<Receiver<()>>,
+    ended: Mutex<Sender<Option<i32>>>,
+}
+
+impl Agent for Sleeper {
+    fn run(&self, _: &Invocation, on_spawn: &mut dyn FnMut(u32)) -> Result<AgentOutput> {
+        acquire(&self.spawned, "spawned")?.send(())?;
+        acquire(&self.go, "go")?.recv()?;
+        let mut child = Command::new("sleep").arg("5").process_group(0).spawn()?;
+        on_spawn(child.id());
+        let status = child.wait()?;
+        acquire(&self.ended, "ended")?.send(status.signal())?;
+        Err(anyhow!("agent stopped"))
+    }
+}
+
+/// Runs one claim whose lease another reaper drops, before or after the agent
+/// process exists, and returns the signal that ended the process.
+fn signal_after_losing_the_lease(heartbeat_ms: u64, before_spawn: bool) -> Result<Option<i32>> {
+    let mut rig = Rig::new(vec![])?;
+    rig.config.heartbeat_ms = heartbeat_ms;
+    let (spawned_tx, spawned) = channel();
+    let (go, go_rx) = channel();
+    let (ended_tx, ended) = channel();
+    rig.fleet = Fleet::new(vec![(
+        "claude".to_owned(),
+        AdapterKind::Claude,
+        Box::new(Sleeper {
+            spawned: Mutex::new(spawned_tx),
+            go: Mutex::new(go_rx),
+            ended: Mutex::new(ended_tx),
+        }) as Box<dyn Agent>,
+    )]);
+
+    std::thread::scope(|scope| -> Result<Option<i32>> {
+        let run = scope.spawn(|| rig.worker().run_once());
+        spawned.recv()?;
+        if !before_spawn {
+            go.send(())?;
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let lease = rig
+            .with_store(|s| s.lease_of_job(&JobId::new("J1")))?
+            .ok_or_else(|| anyhow!("no lease"))?;
+        let gone = EventPayload::LeaseExpired {
+            holder: lease.holder,
+        };
+        rig.with_store(|s| s.append_event(event("gone", &lease.stage_id, gone)))?;
+        if before_spawn {
+            go.send(())?;
+        }
+        let signal = ended.recv()?;
+        run.join().map_err(|_| anyhow!("worker panicked"))??;
+        Ok(signal)
+    })
+}
+
+#[test]
+fn an_agent_whose_lease_is_gone_is_stopped_by_the_heartbeat() -> Result<()> {
+    assert_eq!(signal_after_losing_the_lease(50, false)?, Some(9));
+    Ok(())
+}
+
+#[test]
+fn an_agent_spawned_after_its_lease_is_gone_is_stopped_at_once() -> Result<()> {
+    assert_eq!(signal_after_losing_the_lease(3_600_000, true)?, Some(9));
+    Ok(())
+}
+
+#[test]
+fn a_first_attempt_cannot_settle_append_or_release_for_the_second_under_one_daemon() -> Result<()> {
+    let mut rig = Rig::new(vec![])?;
+    rig.config.heartbeat_ms = 3_600_000;
+    let (started, release) = parked(&mut rig);
+    let ttl = rig.config.lease_ttl_ms;
+
+    std::thread::scope(|scope| -> Result<()> {
+        // Owned here so a failed assertion drops it and frees the parked agents.
+        let release = release;
+        let first = scope.spawn(|| rig.worker().run_once());
+        started.recv()?;
+        advance(&rig, ttl + 1);
+        rig.worker().reap()?;
+        let second = scope.spawn(|| rig.worker().run_once());
+        started.recv()?;
+        let before = rig.timeline()?.len();
+
+        release.send(())?;
+        first.join().map_err(|_| anyhow!("worker panicked"))??;
+        assert_eq!(rig.timeline()?.len(), before, "the first attempt wrote");
+        assert_eq!(live_leases(&rig)?, 1);
+
+        release.send(())?;
+        second.join().map_err(|_| anyhow!("worker panicked"))??;
+        assert_eq!(count(&rig, "stage-succeeded")?, 1);
+        Ok(())
+    })
+}
+
+/// Holds a worker between requeueing its stage and releasing its lease, the
+/// only place it asks for an id after `stage-retried` is in the ledger.
+struct RetryGap<'a> {
+    rig: &'a Rig,
+    reached: Mutex<Sender<()>>,
+    resume: Mutex<Receiver<()>>,
+    passed: AtomicBool,
+}
+
+impl Env for RetryGap<'_> {
+    fn now_ms(&self) -> i64 {
+        self.rig.env.now_ms()
+    }
+
+    fn new_ulid(&self) -> String {
+        let requeued = self.rig.store.try_lock().is_ok_and(|store| {
+            store.read_timeline(&JobId::new("J1")).is_ok_and(|events| {
+                events
+                    .iter()
+                    .any(|e| matches!(e.payload, EventPayload::StageRetried { .. }))
+            })
+        });
+        if requeued && !self.passed.swap(true, Ordering::SeqCst) {
+            // A closed channel means the test already failed: carry on.
+            let _ = self.reached.lock().map(|tx| tx.send(()));
+            let _ = self.resume.lock().map(|rx| rx.recv());
+        }
+        self.rig.env.new_ulid()
+    }
+}
+
+#[test]
+fn a_release_with_an_old_token_leaves_the_new_lease_untouched() -> Result<()> {
+    let mut rig = Rig::new(vec![])?;
+    rig.config.heartbeat_ms = 3_600_000;
+    let (started, release) = parked_with(&mut rig, vec![bad_handoff(), good()]);
+    let (reached_tx, reached) = channel();
+    let (resume, resume_rx) = channel();
+    let gap = RetryGap {
+        rig: &rig,
+        reached: Mutex::new(reached_tx),
+        resume: Mutex::new(resume_rx),
+        passed: AtomicBool::new(false),
+    };
+    let holder_of_job = || -> Result<Option<String>> {
+        let lease = rig.with_store(|s| s.lease_of_job(&JobId::new("J1")))?;
+        Ok(lease.map(|l| l.holder))
+    };
+
+    std::thread::scope(|scope| -> Result<()> {
+        // Owned here so a failed assertion drops them and frees the threads.
+        let (release, resume) = (release, resume);
+        let first = scope.spawn(|| {
+            let worker = Worker {
+                env: &gap,
+                ..rig.worker()
+            };
+            worker.run_once()
+        });
+        started.recv()?;
+        release.send(())?;
+        reached.recv()?;
+        let second = scope.spawn(|| rig.worker().run_once());
+        started.recv()?;
+        let new_lease = holder_of_job()?;
+        assert!(new_lease.is_some());
+
+        resume.send(())?;
+        first.join().map_err(|_| anyhow!("worker panicked"))??;
+        assert_eq!(holder_of_job()?, new_lease);
+
+        release.send(())?;
+        second.join().map_err(|_| anyhow!("worker panicked"))??;
+        assert_eq!(count(&rig, "stage-succeeded")?, 1);
+        Ok(())
+    })
+}
+
+/// Runs `then` once, the first time the clock or an id is asked for after the
+/// ledger holds an event of kind `after`.
+struct Gap<'a> {
+    rig: &'a Rig,
+    after: &'static str,
+    then: &'a (dyn Fn(&Rig) + Sync),
+    passed: AtomicBool,
+}
+
+impl<'a> Gap<'a> {
+    fn new(rig: &'a Rig, after: &'static str, then: &'a (dyn Fn(&Rig) + Sync)) -> Self {
+        let passed = AtomicBool::new(false);
+        Gap {
+            rig,
+            after,
+            then,
+            passed,
+        }
+    }
+
+    fn pass(&self) {
+        let reached = self.rig.store.try_lock().is_ok_and(|store| {
+            store
+                .read_timeline(&JobId::new("J1"))
+                .is_ok_and(|events| events.iter().any(|e| e.payload.kind() == self.after))
+        });
+        if reached && !self.passed.swap(true, Ordering::SeqCst) {
+            (self.then)(self.rig);
+        }
+    }
+}
+
+impl Env for Gap<'_> {
+    fn now_ms(&self) -> i64 {
+        self.pass();
+        self.rig.env.now_ms()
+    }
+
+    fn new_ulid(&self) -> String {
+        self.pass();
+        self.rig.env.new_ulid()
+    }
+}
+
+fn expire_and_reap(rig: &Rig) {
+    advance(rig, rig.config.lease_ttl_ms + 1);
+    let reaped = rig.worker().reap();
+    assert!(reaped.is_ok(), "reap: {reaped:?}");
+}
+
+/// Runs the job until it is finished, reaping the lease right after the first
+/// event of kind `settled`, while the claim that wrote it is still working.
+fn run_reaped_after(rig: &Rig, settled: &'static str) -> Result<()> {
+    let gap = Gap::new(rig, settled, &expire_and_reap);
+    for _ in 0..10 {
+        Worker {
+            env: &gap,
+            ..rig.worker()
+        }
+        .run_once()?;
+        if gap.passed.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    assert!(gap.passed.load(Ordering::SeqCst), "never reached {settled}");
+    Ok(())
+}
+
+#[test]
+fn a_lease_reaped_after_the_last_stage_succeeded_still_completes_the_job() -> Result<()> {
+    let mut control = Rig::new(vec![good()])?;
+    control.config.heartbeat_ms = 3_600_000;
+    control.worker().run_once()?;
+    let mut rig = Rig::new(vec![good()])?;
+    rig.config.heartbeat_ms = 3_600_000;
+
+    run_reaped_after(&rig, "stage-succeeded")?;
+
+    assert_eq!(rig.job_state()?, JobState::Completed);
+    let kinds = rig.kinds()?;
+    assert!(kinds.contains(&"lease-expired"), "{kinds:?}");
+    // Nothing the undisturbed run records about shipping is lost.
+    for kind in control.kinds()? {
+        assert!(
+            kind == "lease-released" || kinds.contains(&kind),
+            "{kind} is missing from {kinds:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_lease_reaped_after_the_stage_failed_still_fails_the_job() -> Result<()> {
+    let mut rig = Rig::new((0..10).map(|_| bad_handoff()).collect())?;
+    rig.config.heartbeat_ms = 3_600_000;
+
+    run_reaped_after(&rig, "stage-failed")?;
+
+    assert_eq!(rig.job_state()?, JobState::Failed);
+    assert_eq!(live_leases(&rig)?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_settled_claim_cannot_finish_the_job_once_a_newer_claim_exists() -> Result<()> {
+    let rig = Rig::new(vec![])?;
+    // Two stages, so a newer claim is possible after the first succeeded.
+    plan_of(&rig, &["implement", "review"])?;
+    let a = claim(&rig, "A", "a")?.ok_or_else(|| anyhow!("A got no claim"))?;
+    let write = |holder: &str, tag: &str, stage: &str, payload| {
+        rig.with_store(|s| s.append_claimed(holder, event(tag, stage, payload)))
+    };
+    write("A", "ok-a", &a.stage_id, EventPayload::StageSucceeded {})?;
+    advance(&rig, rig.config.lease_ttl_ms + 1);
+    rig.worker().reap()?;
+    let needs_human = || EventPayload::JobNeedsHuman {
+        reason: "late".into(),
+    };
+
+    let b = claim(&rig, "B", "b")?.ok_or_else(|| anyhow!("B got no claim"))?;
+    assert!(write("A", "late-1", &a.stage_id, needs_human()).is_err());
+
+    // Also once the newer claim has finished and holds no lease.
+    write("B", "ok-b", &b.stage_id, EventPayload::StageSucceeded {})?;
+    let released = EventPayload::LeaseReleased { holder: "B".into() };
+    write("B", "rel-b", &b.stage_id, released)?;
+    assert_eq!(live_leases(&rig)?, 0);
+    assert!(write("A", "late-2", &a.stage_id, needs_human()).is_err());
+    assert_ne!(rig.job_state()?, JobState::NeedsHuman);
+    Ok(())
+}
+
+#[test]
+fn a_claim_reaped_before_its_stage_ended_cannot_finish_the_job() -> Result<()> {
+    let rig = Rig::new(vec![])?;
+    let a = claim(&rig, "A", "a")?.ok_or_else(|| anyhow!("A got no claim"))?;
+    let started = event(
+        "start",
+        &a.stage_id,
+        EventPayload::StageStarted { attempt: 1 },
+    );
+    rig.with_store(|s| s.append_claimed("A", started))?;
+    advance(&rig, rig.config.lease_ttl_ms + 1);
+    rig.worker().reap()?;
+
+    let late = EventPayload::JobNeedsHuman {
+        reason: "late".into(),
+    };
+    let written = rig.with_store(|s| s.append_claimed("A", event("late", &a.stage_id, late)));
+
+    assert!(written.is_err(), "{written:?}");
+    assert_ne!(rig.job_state()?, JobState::NeedsHuman);
+    Ok(())
+}
+
+#[test]
+fn reap_leaves_a_lease_renewed_after_it_was_listed_as_expired() -> Result<()> {
+    let rig = Rig::new(vec![])?;
+    let a = claim(&rig, "A", "a")?.ok_or_else(|| anyhow!("A got no claim"))?;
+    advance(&rig, rig.config.lease_ttl_ms + 1);
+    // The heartbeat lands between reap's listing and its write.
+    let renew = |rig: &Rig| {
+        let renewed = rig.with_store(|s| s.heartbeat(&a.stage_id, "A", i64::MAX - 1));
+        assert!(matches!(renewed, Ok(true)), "{renewed:?}");
+    };
+    let gap = Gap::new(&rig, "stage-claimed", &renew);
+
+    Worker {
+        env: &Skip {
+            inner: &gap,
+            calls: AtomicBool::new(false),
+        },
+        ..rig.worker()
+    }
+    .reap()?;
+
+    assert_eq!(live_leases(&rig)?, 1);
+    assert!(!rig.kinds()?.contains(&"lease-expired"));
+    assert!(!rig.kinds()?.contains(&"stage-retried"));
+    Ok(())
+}
+
+/// Lets reap's first clock reading, the one it lists leases with, pass through.
+struct Skip<'a, 'b> {
+    inner: &'b Gap<'a>,
+    calls: AtomicBool,
+}
+
+impl Env for Skip<'_, '_> {
+    fn now_ms(&self) -> i64 {
+        if !self.calls.swap(true, Ordering::SeqCst) {
+            return self.inner.rig.env.now_ms();
+        }
+        self.inner.now_ms()
+    }
+
+    fn new_ulid(&self) -> String {
+        self.inner.new_ulid()
+    }
+}
+
+#[test]
+fn a_run_whose_lease_is_gone_leaves_the_handoff_file_alone() -> Result<()> {
+    let mut rig = Rig::new(vec![good()])?;
+    rig.config.heartbeat_ms = 3_600_000;
+    let written = Mutex::new(None);
+    // The lease goes before the agent starts, and a newer attempt's handoff
+    // is at the shared path.
+    let take_over = |rig: &Rig| {
+        expire_and_reap(rig);
+        let jobs = rig.config.data_dir.join("jobs");
+        let path = find_stage_dir(&jobs).map(|dir| dir.join("handoff.md"));
+        if let Some(path) = path {
+            assert!(std::fs::write(&path, "newer").is_ok());
+            if let Ok(mut slot) = written.lock() {
+                *slot = Some(path);
+            }
+        }
+    };
+    let gap = Gap::new(&rig, "stage-started", &take_over);
+
+    Worker {
+        env: &gap,
+        ..rig.worker()
+    }
+    .run_once()?;
+
+    let path = written.lock().ok().and_then(|p| p.clone());
+    let path = path.ok_or_else(|| anyhow!("no stage directory"))?;
+    assert_eq!(std::fs::read_to_string(path)?, "newer");
+    assert!(!rig.kinds()?.contains(&"agent-invoked"));
+    Ok(())
+}
+
+/// The first directory under `jobs/<job>/stages`.
+fn find_stage_dir(jobs: &std::path::Path) -> Option<std::path::PathBuf> {
+    let stages = jobs.join("J1").join("stages");
+    Some(std::fs::read_dir(stages).ok()?.next()?.ok()?.path())
+}
+
+#[test]
+fn reap_requeues_the_stage_even_when_the_interruption_note_cannot_be_written() -> Result<()> {
+    let rig = Rig::new(vec![])?;
+    claim(&rig, "A", "a")?.ok_or_else(|| anyhow!("A got no claim"))?;
+    // A file where the stage directories go.
+    std::fs::create_dir_all(&rig.config.data_dir)?;
+    std::fs::write(rig.config.data_dir.join("jobs"), "")?;
+    advance(&rig, rig.config.lease_ttl_ms + 1);
+
+    let _ = rig.worker().reap();
+
+    assert_eq!(rig.job_state()?, JobState::Queued);
+    Ok(())
 }

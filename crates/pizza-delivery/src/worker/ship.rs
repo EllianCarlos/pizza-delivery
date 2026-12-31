@@ -327,7 +327,7 @@ impl Worker<'_> {
                     evidence: risk.evidence,
                 },
             };
-            self.with_store(|s| s.append_event(event))?;
+            self.write(event)?;
         }
         let remote = self
             .config

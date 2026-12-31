@@ -210,7 +210,10 @@ pub fn aggregate(events: &[Event]) -> Insights {
                 );
             }
             EventPayload::LeaseExpired { holder } => {
-                let slot = leases.entry(holder.clone()).or_default();
+                // A claim's token is `<daemon>/<claim>`; older events name
+                // the daemon alone.
+                let daemon = holder.split('/').next().unwrap_or_default();
+                let slot = leases.entry(daemon.to_owned()).or_default();
                 slot.0 += 1;
                 slot.1.insert(job.to_owned());
             }
@@ -787,7 +790,11 @@ mod tests {
     #[test]
     fn lease_expiries_group_per_daemon_run() {
         let mut log = Log::new();
-        for (job, holder) in [("j1", "daemon-1"), ("j2", "daemon-1"), ("j2", "daemon-2")] {
+        for (job, holder) in [
+            ("j1", "daemon-1/claim-a"),
+            ("j2", "daemon-1"),
+            ("j2", "daemon-2/claim-b"),
+        ] {
             log.add(
                 job,
                 Some("s"),
