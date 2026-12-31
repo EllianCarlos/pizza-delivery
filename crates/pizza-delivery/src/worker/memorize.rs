@@ -140,7 +140,10 @@ impl Worker<'_> {
 
     pub(super) fn memorize(&self, job: &JobId, events: &[Event]) -> Result<()> {
         let record = self.find_job(job)?.ok_or_else(|| anyhow!("job vanished"))?;
-        let repo = record.repo.as_deref().map(PathBuf::from);
+        let repo = record
+            .repo
+            .as_deref()
+            .map(|r| self.config.data_dir.current(r));
         let project = repo
             .as_deref()
             .and_then(Path::file_name)
@@ -167,7 +170,7 @@ impl Worker<'_> {
             .unwrap_or_default();
         let relative = stage_dir(job, 0, "memorize");
         let dir = self.config.data_dir.join(&relative);
-        std::fs::create_dir_all(&dir)?;
+        crate::storage::create_dir(&self.config.data_dir, &dir)?;
         let plan_path = dir.join("plan.jsonl");
         if plan_path.exists() {
             std::fs::remove_file(&plan_path)?;

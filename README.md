@@ -99,7 +99,14 @@ Everything sits under one data directory (`PIZZA_DELIVERY_DATA_DIR`, else `$XDG_
 | `PIZZA_DELIVERY_METRICS_DIR` | metrics | `metrics/` |
 | `PIZZA_DELIVERY_WORKTREES_DIR` | job worktrees | `worktrees/` |
 
-A new location must exist. To move existing data, stop the daemon and run, for example, `pizza-delivery move artifacts /mnt/big/pizza-artifacts` (the parent directory must exist, the destination must be empty). It copies, verifies every file (the ledger through SQLite's backup), repairs git worktree links, and only then removes the original. After an interruption, run the same command again. The new place is remembered in `<data dir>/locations.json`, so no setting is needed; a setting that disagrees with it is an error. A missing, unmounted or read-only location stops the daemon from starting, or from starting new jobs; data is never written to the default place instead.
+A new location must exist, and no location may be, hold or lie inside another one (the data directory holding the ledger is the one exception). To move existing data, stop the daemon and run, for example, `pizza-delivery move artifacts /mnt/big/pizza-artifacts` (the parent directory must exist, the destination must be empty). The new place is remembered in `<data dir>/locations.json`, so no setting is needed; a setting that disagrees with it is an error.
+
+A move is refused while a job holds a lease, while any process has its working directory or an open file in the data (checked through `/proc`, so on Linux), when the destination has too little room, or when the data holds a pipe, socket or device. It copies the data (holes in sparse files stay holes, absolute symlinks into the old place are pointed at the new one, the ledger goes through SQLite's backup), verifies the copy, and then switches `locations.json` in one step:
+
+- Interrupted before the switch, the old place is still the one in use. Run the command again; it discards the half copy and starts over.
+- Interrupted after it, the new place is in use and the daemon starts normally. What is left of the old copy is removed by running the command again. It is first renamed aside (`*.pizza-old-*`, or `ledger.sqlite3.moved-*`), and if anything in it differs from what was copied, it is kept and you are told where it is.
+
+A moved location that is missing, unmounted or read-only is never recreated: the daemon does not start, and a running daemon holds all jobs, including started ones, until it is back.
 
 The daemon warns below `PIZZA_DELIVERY_DISK_WARN_MB` free (default 5120) and starts no new job below `PIZZA_DELIVERY_DISK_STOP_MB` (default 1024); `0` turns a limit off. Jobs already started continue. The warning shows in `pizza-delivery status`, the web UI and the daemon log.
 

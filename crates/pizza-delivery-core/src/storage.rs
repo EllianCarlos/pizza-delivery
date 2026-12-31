@@ -64,6 +64,7 @@ impl Location {
 pub struct DataDir {
     root: PathBuf,
     dirs: [PathBuf; 5],
+    former_worktrees: Vec<PathBuf>,
 }
 
 impl DataDir {
@@ -73,7 +74,30 @@ impl DataDir {
             Some(prefix) => root.join(prefix),
             None => root.clone(),
         });
-        Self { root, dirs }
+        Self {
+            root,
+            dirs,
+            former_worktrees: Vec::new(),
+        }
+    }
+
+    pub fn set_former_worktrees(&mut self, former: Vec<PathBuf>) {
+        self.former_worktrees = former;
+    }
+
+    /// Where a repository recorded at `path` is now: one that lay below an
+    /// earlier worktrees location moved with it.
+    pub fn current(&self, path: impl AsRef<Path>) -> PathBuf {
+        let path = path.as_ref();
+        let worktrees = self.dir(Location::Worktrees);
+        if !path.starts_with(worktrees) {
+            for former in &self.former_worktrees {
+                if let Ok(rest) = path.strip_prefix(former) {
+                    return worktrees.join(rest);
+                }
+            }
+        }
+        path.to_owned()
     }
 
     pub fn root(&self) -> &Path {

@@ -157,9 +157,13 @@ impl Triager<'_> {
         let Some(job) = self.pending()? else {
             return Ok(false);
         };
+        let repo = job
+            .repo
+            .as_deref()
+            .map(|r| self.data_dir.current(r).to_string_lossy().into_owned());
         let report = analyze(
             &job.prompt,
-            job.repo.as_deref(),
+            repo.as_deref(),
             job.options.as_ref(),
             &self.deps,
         );
@@ -207,7 +211,7 @@ impl Triager<'_> {
     /// usual worktree machinery runs unchanged.
     fn scratch_repo(&self, job: &JobId) -> Result<String> {
         let dir = self.data_dir.join("scratch").join(job.as_str());
-        std::fs::create_dir_all(&dir)?;
+        crate::storage::create_dir(self.data_dir, &dir)?;
         if !dir.join(".git").exists() {
             for args in [
                 &["init", "-q"][..],
@@ -270,7 +274,7 @@ impl Triager<'_> {
         let relative = PathBuf::from("jobs").join(job.as_str()).join("context.md");
         let path = self.data_dir.join(&relative);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            crate::storage::create_dir(self.data_dir, dir)?;
         }
         std::fs::write(&path, &context.text)?;
         for used in &context.included {

@@ -88,7 +88,7 @@ impl Worker<'_> {
         let relative = PathBuf::from("jobs").join(job.as_str()).join("report.md");
         let path = self.config.data_dir.join(&relative);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::storage::create_dir(&self.config.data_dir, parent)?;
         }
         std::fs::write(&path, body)?;
         self.record_file(job, None, "report", &relative)
@@ -195,7 +195,7 @@ impl Worker<'_> {
             .join("ci-failure.md");
         let path = self.config.data_dir.join(&relative);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::storage::create_dir(&self.config.data_dir, parent)?;
         }
         std::fs::write(&path, report)?;
         self.record_file(job, None, "ci-failure", &relative)?;
@@ -273,7 +273,11 @@ impl Worker<'_> {
         let Some(found) = self.find_job(job)? else {
             return Ok(Err("ship: job vanished".to_owned()));
         };
-        let Some(repo) = found.repo.as_deref().map(PathBuf::from) else {
+        let Some(repo) = found
+            .repo
+            .as_deref()
+            .map(|r| self.config.data_dir.current(r))
+        else {
             return Ok(Err("ship: job has no repository".to_owned()));
         };
         let worktree = self.worktree_of(&repo, job);
@@ -356,7 +360,7 @@ impl Worker<'_> {
         let relative = PathBuf::from("jobs").join(job.as_str()).join("pr-body.md");
         let path = self.config.data_dir.join(&relative);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::storage::create_dir(&self.config.data_dir, parent)?;
         }
         std::fs::write(&path, &body)?;
         self.record_file(job, None, "pr-body", &relative)?;

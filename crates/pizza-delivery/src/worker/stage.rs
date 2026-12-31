@@ -17,12 +17,16 @@ impl Worker<'_> {
 
     pub(super) fn execute(&self, claimed: &Claimed) -> Result<Verdict> {
         let job = &claimed.job;
-        let Some(repo) = job.repo.as_deref().map(PathBuf::from) else {
+        let Some(repo) = job.repo.as_deref().map(|r| self.config.data_dir.current(r)) else {
             return Ok(Verdict::Fail("job has no repository".to_owned()));
         };
         let worktree = self.worktree_of(&repo, &job.id);
         let base = self.parent_branch(&job.id)?;
         let (branch, on_pr) = self.work_branch(&repo, &job.id, &job.prompt);
+        // git would create a missing worktrees location; this never does.
+        if let Some(parent) = worktree.parent() {
+            crate::storage::create_dir(&self.config.data_dir, parent)?;
+        }
         let made = if on_pr {
             self.git
                 .ensure_pr_worktree(&repo, &worktree, &format!("pizza/{}", job.id), &branch)
@@ -35,7 +39,7 @@ impl Worker<'_> {
         }
         let relative = stage_dir(&job.id, claimed.n, &claimed.name);
         let dir = self.config.data_dir.join(&relative);
-        std::fs::create_dir_all(&dir)?;
+        crate::storage::create_dir(&self.config.data_dir, &dir)?;
         let handoff_rel = relative.join("handoff.md");
         let stage = Some(claimed.stage_id.as_str());
         self.append(

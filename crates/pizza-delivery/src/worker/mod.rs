@@ -294,6 +294,10 @@ impl Worker<'_> {
     }
 
     pub fn run_once(&self) -> Result<bool> {
+        // Jobs wait for a moved location that is gone, such as an unplugged disk.
+        if crate::storage::location_problem(&self.config.data_dir).is_some() {
+            return Ok(false);
+        }
         let request = ClaimRequest {
             holder: self.config.holder.clone(),
             now_ms: self.env.now_ms(),
@@ -314,6 +318,9 @@ impl Worker<'_> {
     }
 
     pub fn reap(&self) -> Result<()> {
+        if crate::storage::location_problem(&self.config.data_dir).is_some() {
+            return Ok(());
+        }
         let now = self.env.now_ms();
         for lease in self.with_store(|s| s.expired_leases(now))? {
             if let (Some(pid), Some(start)) = (lease.pid, lease.pid_start) {
@@ -379,7 +386,7 @@ impl Worker<'_> {
             if job.state != JobState::Completed {
                 continue;
             }
-            let Some(repo) = job.repo.as_deref().map(PathBuf::from) else {
+            let Some(repo) = job.repo.as_deref().map(|r| self.config.data_dir.current(r)) else {
                 continue;
             };
             let worktree = self.worktree_of(&repo, &job.id);
@@ -417,7 +424,7 @@ impl Worker<'_> {
             target.attempt,
             cause.as_str()
         );
-        let (wip, detail) = match job.repo.as_deref().map(PathBuf::from) {
+        let (wip, detail) = match job.repo.as_deref().map(|r| self.config.data_dir.current(r)) {
             Some(repo) => {
                 match self
                     .git
@@ -442,7 +449,7 @@ impl Worker<'_> {
         );
         let path = self.config.data_dir.join(&relative);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::storage::create_dir(&self.config.data_dir, parent)?;
         }
         std::fs::write(&path, &note)?;
         self.record_artifact(target.job, target.stage_id, "interruption-note", &relative)?;
@@ -611,7 +618,22 @@ impl Worker<'_> {
     }
 
     fn execute_and_settle(&self, claimed: &Claimed) -> Result<()> {
-        let verdict = self.execute(claimed)?;
+        let ran = self.execute(claimed);
+        // A location that went away mid-stage takes the stage's work with it,
+        // so it runs again, with no attempt spent, once the location is back.
+        if let Some(problem) = crate::storage::location_problem(&self.config.data_dir) {
+            let wait = Verdict::Park {
+                until_ms: self.env.now_ms(),
+                reason: format!("{problem}: the job waits until it is back"),
+            };
+            return self.settle(
+                &claimed.job.id,
+                &claimed.stage_id,
+                wait,
+                Some(&self.config.holder),
+            );
+        }
+        let verdict = ran?;
         if let Verdict::Retry(cause, reason) = &verdict {
             if cause.interrupts_work() {
                 self.interrupt(&Target::of(claimed), *cause, reason)?;

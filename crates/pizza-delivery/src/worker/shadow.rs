@@ -54,7 +54,7 @@ impl Worker<'_> {
             .and_then(|bytes| {
                 let path = self.config.data_dir.join(&relative);
                 if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
+                    crate::storage::create_dir(&self.config.data_dir, dir)?;
                 }
                 std::fs::write(path, bytes)?;
                 self.record_file(job, None, DECISION_KIND, &relative)
@@ -140,7 +140,7 @@ impl Worker<'_> {
             .join("model-shadow.json");
         let path = self.config.data_dir.join(&relative);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            crate::storage::create_dir(&self.config.data_dir, dir)?;
         }
         std::fs::write(&path, serde_json::to_vec_pretty(&record)?)?;
         self.record_file(job, None, SHADOW_KIND, &relative)

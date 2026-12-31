@@ -149,6 +149,8 @@ struct Script {
     stderr: &'static str,
     exit_code: i32,
     timed_out: bool,
+    /// A disk that goes away while the agent runs, leaving its mount point.
+    unplug: Option<PathBuf>,
 }
 
 struct FakeAgent {
@@ -178,6 +180,10 @@ impl Agent for FakeAgent {
         }
         if let Some(text) = script.handoff {
             std::fs::write(&inv.handoff_path, text)?;
+        }
+        if let Some(disk) = &script.unplug {
+            std::fs::remove_dir_all(disk)?;
+            std::fs::create_dir(disk)?;
         }
         Ok(AgentOutput {
             stdout: script.stdout.to_owned(),

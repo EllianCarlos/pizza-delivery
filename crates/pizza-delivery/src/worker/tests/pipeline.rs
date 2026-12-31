@@ -349,3 +349,42 @@ fn a_full_disk_holds_new_jobs_and_lets_started_ones_continue() -> Result<()> {
     assert!(rig.worker().tick()?, "a started job goes on");
     Ok(())
 }
+
+#[test]
+fn a_job_waits_for_a_location_that_went_away_and_is_never_moved_to_the_main_disk() -> Result<()> {
+    let disk = tempfile::TempDir::new()?;
+    let artifacts = disk.path().join("artifacts");
+    let plug_in = || -> std::io::Result<()> {
+        std::fs::write(artifacts.join(".pizza-delivery-artifacts"), "")
+    };
+    std::fs::create_dir(&artifacts)?;
+    let unplugged = Script {
+        unplug: Some(artifacts.clone()),
+        ..good()
+    };
+    let mut rig = Rig::new(vec![unplugged, good()])?;
+    rig.config
+        .data_dir
+        .set(pizza_delivery_core::Location::Artifacts, &artifacts);
+    let main_disk = rig.config.data_dir.root().to_owned();
+
+    assert!(!rig.worker().tick()?, "gone before the job started");
+    assert_eq!(std::fs::read_dir(&artifacts)?.count(), 0);
+
+    plug_in()?;
+    assert!(rig.worker().tick()?);
+    assert_eq!(
+        std::fs::read_dir(&artifacts)?.count(),
+        0,
+        "nothing recreated"
+    );
+    assert!(!main_disk.join("jobs").exists());
+    assert!(rig.kinds()?.contains(&"job-parked"));
+    assert!(!rig.kinds()?.contains(&"job-failed"));
+    assert!(!rig.worker().tick()?, "still gone: the job waits");
+
+    plug_in()?;
+    assert!(rig.worker().tick()?);
+    assert!(rig.kinds()?.contains(&"job-completed"));
+    Ok(())
+}
