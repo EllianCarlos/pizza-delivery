@@ -411,6 +411,39 @@ impl Harness {
         Ok((status, head.to_owned(), body.to_owned()))
     }
 
+    /// One request with exactly the given header lines, so a test controls
+    /// `Host`. Returns the status and the response body.
+    pub fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        payload: &str,
+    ) -> TestResult<(u16, String)> {
+        self.run(&["status"])?;
+        let mut stream = TcpStream::connect(("127.0.0.1", self.http_port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let extra: String = headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\n{extra}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        )?;
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes)?;
+        let raw = String::from_utf8_lossy(&bytes).into_owned();
+        let (head, body) = raw.split_once("\r\n\r\n").ok_or("malformed response")?;
+        let status = head.split_whitespace().nth(1).ok_or("no status")?.parse()?;
+        Ok((status, body.to_owned()))
+    }
+
+    pub fn http_port(&self) -> u16 {
+        self.http_port
+    }
+
     pub fn get(&self, path: &str) -> TestResult<serde_json::Value> {
         let (status, body) = self.http("GET", path, None)?;
         assert_eq!(status, 200, "GET {path}: {body}");
