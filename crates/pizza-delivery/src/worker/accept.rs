@@ -41,7 +41,7 @@ impl Worker<'_> {
                     evidence: f.evidence,
                 },
             };
-            self.with_store(|s| s.append_event(event))?;
+            self.write(event)?;
         }
         Ok(())
     }
@@ -81,6 +81,11 @@ impl Worker<'_> {
     }
 
     pub(super) fn accept_output(&self, claimed: &Claimed, run: &StageRun) -> Result<Verdict> {
+        if claimed.name == "review" {
+            if let Some(verdict) = self.unusable_verdict(claimed, run)? {
+                return Ok(verdict);
+            }
+        }
         let handoff_rel = run.handoff_rel.as_path();
         let path = self.config.data_dir.join(handoff_rel);
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -188,27 +193,10 @@ impl Worker<'_> {
         Ok(Ok(Vec::new()))
     }
 
-    pub(super) fn accept_review(
-        &self,
-        claimed: &Claimed,
-        run: &StageRun,
-    ) -> Result<Result<Vec<Feedback>, String>> {
-        let rel = run.relative.join("review.md");
-        let Some(report) = self.read_data(&rel.to_string_lossy()) else {
-            return Ok(Err("invalid review: agent wrote no review.md".to_owned()));
-        };
-        if let Err(e) = review::parse_report(&report) {
-            return Ok(Err(format!("invalid review: {e}")));
-        }
-        self.record_artifact(&claimed.job.id, &claimed.stage_id, "review-report", &rel)?;
-        Ok(Ok(Vec::new()))
-    }
-
     pub(super) fn plan_review_follow_up(&self, claimed: &Claimed, run: &StageRun) -> Result<()> {
-        let report = self
-            .read_data(&run.relative.join("review.md").to_string_lossy())
-            .unwrap_or_default();
-        let findings = review::parse_report(&report).unwrap_or_default();
+        let text =
+            std::fs::read_to_string(self.config.data_dir.join(&run.relative).join("review.json"))?;
+        let findings = review::Verdict::read(&text)?.findings();
         let events = self.with_store(|s| s.read_timeline(&claimed.job.id))?;
         let added = vec![
             PlannedStage {

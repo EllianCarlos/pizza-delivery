@@ -122,6 +122,12 @@ impl Store for NotifyingStore {
         Ok(stored)
     }
 
+    fn append_claimed(&mut self, holder: &str, event: NewEvent) -> Result<Event, StoreError> {
+        let stored = self.inner.append_claimed(holder, event)?;
+        self.announce(&stored);
+        Ok(stored)
+    }
+
     fn claim_stage(&mut self, request: ClaimRequest) -> Result<Option<Claimed>, StoreError> {
         self.inner.claim_stage(request)
     }
@@ -131,17 +137,29 @@ impl Store for NotifyingStore {
         stage_id: &str,
         holder: &str,
         expires_ms: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         self.inner.heartbeat(stage_id, holder, expires_ms)
     }
 
     fn set_lease_process(
         &mut self,
         stage_id: &str,
+        holder: &str,
         pid: u32,
         start: u64,
-    ) -> Result<(), StoreError> {
-        self.inner.set_lease_process(stage_id, pid, start)
+    ) -> Result<bool, StoreError> {
+        self.inner.set_lease_process(stage_id, holder, pid, start)
+    }
+
+    fn expire_lease(
+        &mut self,
+        event: NewEvent,
+    ) -> Result<Option<(Event, ExpiredLease)>, StoreError> {
+        let expired = self.inner.expire_lease(event)?;
+        if let Some((stored, _)) = &expired {
+            self.announce(stored);
+        }
+        Ok(expired)
     }
 
     fn expired_leases(&self, now_ms: i64) -> Result<Vec<ExpiredLease>, StoreError> {

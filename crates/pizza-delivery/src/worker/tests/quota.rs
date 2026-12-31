@@ -221,6 +221,7 @@ fn a_configuration_error_fails_fast_without_retry_or_fallback() -> Result<()> {
                     timed_out: false,
                     review: None,
                     unplug: None,
+                    report: None,
                 }],
             ),
             ("claude", AdapterKind::Claude, vec![good()]),
@@ -271,6 +272,7 @@ fn a_healthy_rate_limit_event_is_ledgered_as_an_allowed_quota_signal() -> Result
         timed_out: false,
         review: None,
         unplug: None,
+        report: None,
     }])?;
 
     rig.worker().tick()?;

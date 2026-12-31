@@ -144,7 +144,9 @@ impl Git for FakeGit {
 #[derive(Default)]
 struct Script {
     handoff: Option<&'static str>,
+    /// What the run leaves in `review.json` and in `review.md`.
     review: Option<&'static str>,
+    report: Option<&'static str>,
     stdout: &'static str,
     stderr: &'static str,
     exit_code: i32,
@@ -176,6 +178,9 @@ impl Agent for FakeAgent {
             &inv.prompt,
         )?;
         if let Some(text) = script.review {
+            std::fs::write(inv.handoff_path.with_file_name("review.json"), text)?;
+        }
+        if let Some(text) = script.report {
             std::fs::write(inv.handoff_path.with_file_name("review.md"), text)?;
         }
         if let Some(text) = script.handoff {
@@ -316,6 +321,7 @@ impl Rig {
             fleet: &self.fleet,
             routing: &self.routing,
             config: &self.config,
+            claim: None,
         }
     }
 
@@ -355,10 +361,13 @@ fn good() -> Script {
     }
 }
 
+const APPROVED: &str = r#"{"decision":"approve","would_merge":true,"does_what_was_asked":{"answer":"yes","why":"it does"},"code_quality":{"answer":"good","why":"tidy"},"findings":[{"blocking":false,"text":"nit","evidence":"a.rs:1"}],"criteria":[]}"#;
+const REJECTED: &str = r#"{"decision":"reject","would_merge":false,"does_what_was_asked":{"answer":"yes","why":"it does"},"code_quality":{"answer":"good","why":"tidy"},"findings":[{"blocking":true,"text":"broken","evidence":"a.rs:1"}],"criteria":[]}"#;
+
 fn good_review() -> Script {
     Script {
         handoff: Some(HANDOFF),
-        review: Some("## Findings\n\n- [non-blocking] nit\n"),
+        review: Some(APPROVED),
         stdout: OK_RESULT,
         ..Script::default()
     }
@@ -367,7 +376,7 @@ fn good_review() -> Script {
 fn blocking_review() -> Script {
     Script {
         handoff: Some(HANDOFF),
-        review: Some("## Findings\n\n- [blocking] broken\n"),
+        review: Some(REJECTED),
         stdout: OK_RESULT,
         ..Script::default()
     }

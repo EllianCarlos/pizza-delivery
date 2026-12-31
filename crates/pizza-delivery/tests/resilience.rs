@@ -97,7 +97,9 @@ fn a_crash_is_recovered_as_a_new_attempt_with_a_note_and_without_duplicate_work(
     let holder: String = h
         .raw_db()?
         .query_row("SELECT holder FROM leases", [], |r| r.get(0))?;
+    // The holder is `daemon-<pid>/<claim>`.
     let pid = holder.trim_start_matches("daemon-");
+    let pid = pid.split_once('/').map_or(pid, |(pid, _)| pid);
     assert!(Command::new("kill").args(["-9", pid]).status()?.success());
     // `kill` returns before the kernel has finished tearing the daemon down,
     // and a child forked by the daemon but not yet exec'd can briefly keep its

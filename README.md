@@ -6,9 +6,9 @@ Autonomous prompt queue: `pizza-delivery "<prompt>"` enqueues a job that local A
 
 After the review stage passes, the daemon marks the job's PR ready and merges it with `gh pr merge --merge` (a merge commit, never a rebase-merge). It merges only when all of these hold; otherwise the PR stays open and a `pr-not-merged` ledger event records the reason (shown in the job detail's event list):
 
-- the plan had a review stage and its final report has no blocking findings;
-- the diff does not trip the diff policy (CI workflows, git hooks, `.envrc`, devenv or flake files, install scripts); those PRs stay labelled drafts;
-- CI checks pass and the PR's mergeable state is clean (pending checks are awaited for up to 10 minutes);
+- the plan had a review stage and its final verdict (`review.json`) approves it, would merge it, says yes to whether it does what was asked and good to code quality, and has no blocking finding and no unmet acceptance criterion;
+- the diff does not trip the diff policy (CI workflows, git hooks, `.envrc`, devenv or flake files, install scripts); those PRs are not auto-merged, and the ones the daemon opens stay labelled drafts;
+- CI checks pass and the PR's mergeable state is clean (pending checks are awaited for up to 20 minutes);
 - for a follow-up job, the parent job's PR is already merged (stacked PRs merge dependencies first).
 
 Set `PIZZA_DELIVERY_AUTO_MERGE=off` (also `0`, `false`, `no`) to disable it; it defaults to on. A merged PR is recorded as a `pr-merged` event.
@@ -77,7 +77,7 @@ a new one. Closed PRs and PRs from forks get a fresh `pizza/<job>` branch.
 
 ### Jobs without a repository
 
-A prompt that matches no known project runs as an `action`: one `act` stage in a fresh scratch repository under the data dir, with your home directory writable in its sandbox, ending in a report with no pull request. The job records a medium-severity assumption saying so; if a project was meant, resubmit with `--repo`. A mistyped `--repo` is still rejected at submit.
+A prompt that matches no known project runs as an `action`: one `act` stage in a fresh scratch repository under the data dir, with your home directory writable if a sandbox profile is selected, ending in a report with no pull request. The job records a medium-severity assumption saying so; if a project was meant, resubmit with `--repo`. A mistyped `--repo` is still rejected at submit.
 
 ### Waiting for CI
 
@@ -85,7 +85,7 @@ After the draft PR is opened, the daemon always waits (up to 20 minutes) for eve
 
 ### Budget cap
 
-A job is capped by money, not tokens: `PIZZA_DELIVERY_BUDGET_CAP_USD` (default 10; `off` disables it) is checked against the cost agents report. The token cap still applies to stages whose agent reports no cost. A stage that overruns but finished its work is kept; the job parks only if stages remain.
+A job is capped by money, not tokens: `PIZZA_DELIVERY_BUDGET_CAP_USD` (default 10; `off` disables it) is checked against the cost agents report. The token cap still applies to stages whose agent reports no cost. Usage is read only from Claude today; counting the other agents is planned. A stage that overruns but finished its work is kept; the job parks only if stages remain.
 
 ### Where data lives
 
@@ -114,6 +114,6 @@ The daemon warns below `PIZZA_DELIVERY_DISK_WARN_MB` free (default 5120) and sta
 
 The `repo` of a submitted job is checked at submit time: an absolute path must be a git checkout, and a name is matched against known projects by name or path. An unknown name is rejected with the closest matches (`repository "ellians-master" was not found; did you mean ellians-masters?`).
 
-Status: design phase. Start with [docs/designs/pizza-delivery.md](docs/designs/pizza-delivery.md) and [GLOSSARY.md](GLOSSARY.md).
+Status: in use and under rework; planned behaviour is marked in [docs/philosophy.md](docs/philosophy.md). Start with [docs/designs/pizza-delivery.md](docs/designs/pizza-delivery.md) and [GLOSSARY.md](GLOSSARY.md).
 
 Licensed under either of MIT ([LICENSE-MIT](LICENSE-MIT)) or Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)) at your option.

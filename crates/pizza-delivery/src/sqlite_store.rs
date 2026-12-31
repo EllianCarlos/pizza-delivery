@@ -3,8 +3,8 @@ use std::path::Path;
 use pizza_delivery_core::event::{Actor, Event, EventPayload};
 use pizza_delivery_core::job::{apply, JobState};
 use pizza_delivery_core::{
-    next_claim, pick, Candidate, ClaimPlan, ClaimRequest, Claimed, ExpiredLease, Job, JobId,
-    NewEvent, NewJob, Priority, Slot, Store, StoreError,
+    finishes_own_claim, next_claim, pick, Candidate, ClaimPlan, ClaimRequest, Claimed,
+    ExpiredLease, Job, JobId, NewEvent, NewJob, Priority, Slot, Store, StoreError,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
@@ -375,6 +375,71 @@ fn append_in(tx: &Transaction<'_>, new: NewEvent) -> Result<(Event, Job), StoreE
     Ok((event, job))
 }
 
+impl SqliteStore {
+    fn append_fenced(
+        &mut self,
+        holder: Option<&str>,
+        event: NewEvent,
+    ) -> Result<Event, StoreError> {
+        let tx = self.conn.transaction().map_err(backend)?;
+        if let Some(holder) = holder {
+            let held: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM leases WHERE holder = ?1",
+                    params![holder],
+                    |r| r.get(0),
+                )
+                .map_err(backend)?;
+            if held == 0
+                && !finishes_own_claim(&timeline_in(&tx, &event.job_id)?, holder, &event.payload)
+            {
+                return Err(StoreError::Fenced(format!("lease of {holder} is gone")));
+            }
+        }
+        if event.payload.is_system() {
+            let event = append_system(&tx, event)?;
+            tx.commit().map_err(backend)?;
+            return Ok(event);
+        }
+        if let Some(stage_id) = event.stage_id.as_deref() {
+            let finished = load_job(&tx, &event.job_id)?
+                .map(|j| j.state)
+                .filter(|state| {
+                    matches!(
+                        state,
+                        JobState::Failed | JobState::Completed | JobState::NeedsHuman
+                    )
+                });
+            // A finished job still takes a lease event that clears a lease
+            // row that exists; everything else is a stale run's late write.
+            let clears_live_lease = match &event.payload {
+                EventPayload::LeaseExpired { holder } | EventPayload::LeaseReleased { holder } => {
+                    tx.query_row(
+                        "SELECT COUNT(*) FROM leases WHERE stage_id = ?1 AND holder = ?2",
+                        params![stage_id, holder],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(backend)?
+                        > 0
+                }
+                _ => false,
+            };
+            if let (Some(state), false) = (finished, clears_live_lease) {
+                return Err(StoreError::Fenced(format!(
+                    "{} for stage {} of {} job {}",
+                    event.payload.kind(),
+                    stage_id,
+                    state.as_str(),
+                    event.job_id
+                )));
+            }
+        }
+        let (event, _) = append_in(&tx, event)?;
+        tx.commit().map_err(backend)?;
+        Ok(event)
+    }
+}
+
 impl Store for SqliteStore {
     fn enqueue_job(&mut self, new: NewJob) -> Result<Job, StoreError> {
         let event = NewEvent {
@@ -444,50 +509,12 @@ impl Store for SqliteStore {
     }
 
     fn append_event(&mut self, event: NewEvent) -> Result<Event, StoreError> {
-        let tx = self.conn.transaction().map_err(backend)?;
-        if event.payload.is_system() {
-            let event = append_system(&tx, event)?;
-            tx.commit().map_err(backend)?;
-            return Ok(event);
-        }
-        if let Some(stage_id) = event.stage_id.as_deref() {
-            let finished = load_job(&tx, &event.job_id)?
-                .map(|j| j.state)
-                .filter(|state| {
-                    matches!(
-                        state,
-                        JobState::Failed | JobState::Completed | JobState::NeedsHuman
-                    )
-                });
-            // A finished job still takes a lease event that clears a lease
-            // row that exists; everything else is a stale run's late write.
-            let clears_live_lease = match &event.payload {
-                EventPayload::LeaseExpired { holder } | EventPayload::LeaseReleased { holder } => {
-                    tx.query_row(
-                        "SELECT COUNT(*) FROM leases WHERE stage_id = ?1 AND holder = ?2",
-                        params![stage_id, holder],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .map_err(backend)?
-                        > 0
-                }
-                _ => false,
-            };
-            if let (Some(state), false) = (finished, clears_live_lease) {
-                return Err(StoreError::Fenced(format!(
-                    "{} for stage {} of {} job {}",
-                    event.payload.kind(),
-                    stage_id,
-                    state.as_str(),
-                    event.job_id
-                )));
-            }
-        }
-        let (event, _) = append_in(&tx, event)?;
-        tx.commit().map_err(backend)?;
-        Ok(event)
+        self.append_fenced(None, event)
     }
 
+    fn append_claimed(&mut self, holder: &str, event: NewEvent) -> Result<Event, StoreError> {
+        self.append_fenced(Some(holder), event)
+    }
     fn claim_stage(&mut self, request: ClaimRequest) -> Result<Option<Claimed>, StoreError> {
         let mut plans: Vec<(Job, ClaimPlan)> = Vec::new();
         for job in self.list_jobs()?.into_iter().filter(|j| {
@@ -612,29 +639,63 @@ impl Store for SqliteStore {
         stage_id: &str,
         holder: &str,
         expires_ms: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         self.conn
             .execute(
                 "UPDATE leases SET expires_ms = ?3 WHERE stage_id = ?1 AND holder = ?2",
                 params![stage_id, holder, expires_ms],
             )
-            .map(|_| ())
+            .map(|rows| rows > 0)
             .map_err(backend)
     }
 
     fn set_lease_process(
         &mut self,
         stage_id: &str,
+        holder: &str,
         pid: u32,
         start: u64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         self.conn
             .execute(
-                "UPDATE leases SET pid = ?2, pid_start = ?3 WHERE stage_id = ?1",
-                params![stage_id, pid as i64, start as i64],
+                "UPDATE leases SET pid = ?3, pid_start = ?4 WHERE stage_id = ?1 AND holder = ?2",
+                params![stage_id, holder, pid as i64, start as i64],
             )
-            .map(|_| ())
+            .map(|rows| rows > 0)
             .map_err(backend)
+    }
+
+    fn expire_lease(
+        &mut self,
+        event: NewEvent,
+    ) -> Result<Option<(Event, ExpiredLease)>, StoreError> {
+        let (Some(stage_id), EventPayload::LeaseExpired { holder }) =
+            (event.stage_id.as_deref(), &event.payload)
+        else {
+            return Err(StoreError::Backend(format!(
+                "{} does not expire a lease",
+                event.payload.kind()
+            )));
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let lease = tx
+            .query_row(
+                "SELECT job_id, stage_id, holder, pid, pid_start FROM leases
+                 WHERE stage_id = ?1 AND holder = ?2 AND expires_ms <= ?3",
+                params![stage_id, holder, event.ts_ms],
+                lease_row,
+            )
+            .optional()
+            .map_err(backend)?;
+        let Some(lease) = lease else {
+            return Ok(None);
+        };
+        let (event, _) = append_in(&tx, event)?;
+        tx.commit().map_err(backend)?;
+        Ok(Some((event, lease)))
     }
 
     fn lease_of_job(&self, job: &JobId) -> Result<Option<ExpiredLease>, StoreError> {
