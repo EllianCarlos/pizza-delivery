@@ -107,3 +107,32 @@ fn with_auto_merge_off_the_pull_request_stays_open() -> TestResult {
     assert!(run.remote_git(&["show", "main:greeting.txt"]).is_err());
     Ok(())
 }
+
+#[test]
+fn a_failing_agent_ends_the_job_without_a_pull_request() -> TestResult {
+    let run = Scenario {
+        implement: "exit 1",
+        ..Scenario::default()
+    }
+    .run()?;
+
+    assert_eq!(run.state, "failed");
+    assert!(run.gh_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn with_failing_ci_the_pull_request_is_never_merged() -> TestResult {
+    let run = Scenario {
+        ci: "FAILURE",
+        ..Scenario::default()
+    }
+    .run()?;
+
+    // One automatic fix round, then the job is handed to a person.
+    assert_eq!(run.state, "needs-human");
+    assert!(run.stages().contains(&"fix"));
+    assert!(!run.gh_calls()?.contains(&"pr merge".to_owned()));
+    assert!(run.remote_git(&["show", "main:greeting.txt"]).is_err());
+    Ok(())
+}

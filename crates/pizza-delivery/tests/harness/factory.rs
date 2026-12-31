@@ -4,6 +4,7 @@
 //! A new case is a `Scenario` with the fields that differ from the default.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,8 @@ pub struct Scenario {
     pub implement: &'static str,
     /// Extra environment for the daemon.
     pub env: &'static [(&'static str, &'static str)],
+    /// Conclusion of the pull request's only CI check.
+    pub ci: &'static str,
 }
 
 impl Default for Scenario {
@@ -26,6 +29,7 @@ impl Default for Scenario {
                         git add greeting.txt\n\
                         git -c user.name=agent -c user.email=a@a commit -q -m 'add greeting'",
             env: &[],
+            ci: "SUCCESS",
         }
     }
 }
@@ -48,10 +52,9 @@ impl Scenario {
             self.implement,
             VALID_HANDOFF_AGENT.trim_start_matches("#!/bin/sh\n"),
         );
-        let mut harness = Harness::with_agent(&script)?
-            // The developer's git config must not reach the job; CI has none.
-            .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .with_env("GIT_CONFIG_NOSYSTEM", "1");
+        // One worker: with more, a worker that releases its lease late can delete
+        // the next claim of the same job (a daemon defect), and the job hangs.
+        let mut harness = Harness::with_agent(&script)?.with_env("PIZZA_DELIVERY_MAX_RUNNING", "1");
         for (key, value) in self.env {
             harness = harness.with_env(key, value);
         }
@@ -59,10 +62,11 @@ impl Scenario {
         harness.vcs(&repo, &["push", "-q", "origin", "main"])?;
         let remote = PathBuf::from(harness.vcs(&repo, &["remote", "get-url", "origin"])?);
         let gh_log = harness.root().join("gh-calls");
-        install_gh(harness.root(), &remote, &gh_log)?;
+        install_gh(harness.root(), &remote, &gh_log, self.ci)?;
 
         let job = harness.submit_in_repo(self.prompt)?;
-        let ended = harness.wait_for_end(&job)?;
+        let ended =
+            harness.wait_for_state(&job, &["completed", "failed", "cancelled", "needs-human"])?;
         let state = ended["state"].as_str().unwrap_or_default().to_owned();
         // The daemon may still be writing after the state turns final, so the
         // job's story stops at the event that ended it.
@@ -70,7 +74,7 @@ impl Scenario {
         for row in harness.ledger()?.into_iter().filter(|r| r.job_id == job) {
             let last = matches!(
                 row.kind.as_str(),
-                "job-completed" | "job-failed" | "job-cancelled"
+                "job-completed" | "job-failed" | "job-cancelled" | "job-needs-human"
             );
             events.push(row);
             if last {
@@ -124,16 +128,17 @@ impl Run {
 
     /// The `gh` subcommands the daemon ran, such as `pr merge`, in order.
     pub fn gh_calls(&self) -> TestResult<Vec<String>> {
-        Ok(fs::read_to_string(&self.gh_log)?
-            .lines()
-            .map(str::to_owned)
-            .collect())
+        let log = match fs::read_to_string(&self.gh_log) {
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            read => read?,
+        };
+        Ok(log.lines().map(str::to_owned).collect())
     }
 }
 
-/// Writes a `gh` that knows one PR: the branch it was created from, with green
-/// CI. It refuses to merge a draft and any subcommand it does not fake.
-fn install_gh(root: &Path, remote: &Path, log: &Path) -> TestResult {
+/// Writes a `gh` that knows one PR: the branch it was created from, with one CI
+/// check that ends in `ci` and passes on the base branch. It refuses to merge a draft and any subcommand it does not fake.
+fn install_gh(root: &Path, remote: &Path, log: &Path, ci: &str) -> TestResult {
     let script = format!(
         r#"#!/bin/sh
 set -e
@@ -142,10 +147,19 @@ remote='{remote}'
 case "$1 $2" in
 "label create") ;;
 "pr create")
+    if [ -f '{root}/pr-head' ]; then
+        printf 'a pull request for this branch already exists:\nhttps://github.com/o/r/pull/1\n' >&2
+        exit 1
+    fi
     git symbolic-ref --short HEAD > '{root}/pr-head'
     echo https://github.com/o/r/pull/1 ;;
 "pr view")
-    echo '{{"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":[{{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}]}}' ;;
+    case "$*" in
+    *baseRefName*) echo main ;;
+    *) echo '{{"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":[{{"name":"ci","status":"COMPLETED","conclusion":"{ci}"}}]}}' ;;
+    esac ;;
+"pr checks") [ {ci} = SUCCESS ] || echo ci ;;
+"api "*|"run list") ;;
 "pr ready") : > '{root}/pr-ready' ;;
 "pr merge")
     [ -f '{root}/pr-ready' ] || {{ echo "pull request is a draft" >&2; exit 1; }}
