@@ -3,8 +3,8 @@ use std::path::Path;
 use pizza_delivery_core::event::{Actor, Event, EventPayload};
 use pizza_delivery_core::job::{apply, JobState};
 use pizza_delivery_core::{
-    next_claim, pick, Candidate, ClaimPlan, ClaimRequest, Claimed, ExpiredLease, Job, JobId,
-    NewEvent, NewJob, Priority, Slot, Store, StoreError,
+    finishes_own_claim, next_claim, pick, Candidate, ClaimPlan, ClaimRequest, Claimed,
+    ExpiredLease, Job, JobId, NewEvent, NewJob, Priority, Slot, Store, StoreError,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
@@ -390,7 +390,9 @@ impl SqliteStore {
                     |r| r.get(0),
                 )
                 .map_err(backend)?;
-            if held == 0 {
+            if held == 0
+                && !finishes_own_claim(&timeline_in(&tx, &event.job_id)?, holder, &event.payload)
+            {
                 return Err(StoreError::Fenced(format!("lease of {holder} is gone")));
             }
         }
@@ -654,6 +656,39 @@ impl Store for SqliteStore {
             )
             .map(|rows| rows > 0)
             .map_err(backend)
+    }
+
+    fn expire_lease(
+        &mut self,
+        event: NewEvent,
+    ) -> Result<Option<(Event, ExpiredLease)>, StoreError> {
+        let (Some(stage_id), EventPayload::LeaseExpired { holder }) =
+            (event.stage_id.as_deref(), &event.payload)
+        else {
+            return Err(StoreError::Backend(format!(
+                "{} does not expire a lease",
+                event.payload.kind()
+            )));
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let lease = tx
+            .query_row(
+                "SELECT job_id, stage_id, holder, pid, pid_start FROM leases
+                 WHERE stage_id = ?1 AND holder = ?2 AND expires_ms <= ?3",
+                params![stage_id, holder, event.ts_ms],
+                lease_row,
+            )
+            .optional()
+            .map_err(backend)?;
+        let Some(lease) = lease else {
+            return Ok(None);
+        };
+        let (event, _) = append_in(&tx, event)?;
+        tx.commit().map_err(backend)?;
+        Ok(Some((event, lease)))
     }
 
     fn lease_of_job(&self, job: &JobId) -> Result<Option<ExpiredLease>, StoreError> {

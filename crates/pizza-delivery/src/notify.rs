@@ -151,6 +151,17 @@ impl Store for NotifyingStore {
         self.inner.set_lease_process(stage_id, holder, pid, start)
     }
 
+    fn expire_lease(
+        &mut self,
+        event: NewEvent,
+    ) -> Result<Option<(Event, ExpiredLease)>, StoreError> {
+        let expired = self.inner.expire_lease(event)?;
+        if let Some((stored, _)) = &expired {
+            self.announce(stored);
+        }
+        Ok(expired)
+    }
+
     fn expired_leases(&self, now_ms: i64) -> Result<Vec<ExpiredLease>, StoreError> {
         self.inner.expired_leases(now_ms)
     }

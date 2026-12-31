@@ -242,6 +242,23 @@ impl Worker<'_> {
             .flatten())
     }
 
+    /// Removes an earlier run's handoff, only while this claim holds the
+    /// lease. The store stays locked for both, so the check cannot go stale
+    /// before the removal. `false` means the lease is gone.
+    fn clear_handoff(&self, stage_id: &str, path: &Path) -> Result<bool> {
+        let expires = self.env.now_ms() + self.config.lease_ttl_ms;
+        let mut store = acquire(self.store, "store")?;
+        if let Some(claim) = self.claim {
+            if !store.heartbeat(stage_id, &claim.token, expires)? {
+                return Ok(false);
+            }
+        }
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn try_candidate(
         &self,
         claimed: &Claimed,
@@ -258,8 +275,10 @@ impl Worker<'_> {
                 candidate.agent
             ))));
         };
-        if run.handoff_path.exists() {
-            std::fs::remove_file(&run.handoff_path)?;
+        if !self.clear_handoff(&claimed.stage_id, &run.handoff_path)? {
+            return Ok(Attempt::Settled(Verdict::Fail(
+                "the lease is gone".to_owned(),
+            )));
         }
         let Some(rendered) = self.render_prompt(claimed, run)? else {
             return Ok(Attempt::Settled(Verdict::Fail(format!(

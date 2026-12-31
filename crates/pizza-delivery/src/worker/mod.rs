@@ -220,6 +220,12 @@ impl Worker<'_> {
     }
 
     fn append(&self, job: &JobId, stage: Option<&str>, payload: EventPayload) -> Result<()> {
+        self.try_append(job, stage, payload)?;
+        Ok(())
+    }
+
+    /// [`Self::append`], telling whether the event was recorded.
+    fn try_append(&self, job: &JobId, stage: Option<&str>, payload: EventPayload) -> Result<bool> {
         self.write(NewEvent {
             id: self.env.new_ulid(),
             job_id: job.clone(),
@@ -230,16 +236,17 @@ impl Worker<'_> {
         })
     }
 
-    fn write(&self, event: NewEvent) -> Result<()> {
+    /// `false`: the write was a stale run's and was dropped.
+    fn write(&self, event: NewEvent) -> Result<bool> {
         let written = self.with_store(|s| match self.claim {
             Some(claim) => s.append_claimed(&claim.token, event),
             None => s.append_event(event),
         });
         match written {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(true),
             // A stale run: drop its write quietly.
             Err(e) if matches!(e.downcast_ref::<StoreError>(), Some(StoreError::Fenced(_))) => {
-                Ok(())
+                Ok(false)
             }
             Err(e) => Err(e),
         }
@@ -352,20 +359,27 @@ impl Worker<'_> {
 
     pub fn reap(&self) -> Result<()> {
         let now = self.env.now_ms();
-        for lease in self.with_store(|s| s.expired_leases(now))? {
+        for listed in self.with_store(|s| s.expired_leases(now))? {
+            let expiry = NewEvent {
+                id: self.env.new_ulid(),
+                job_id: listed.job_id.clone(),
+                stage_id: Some(listed.stage_id.clone()),
+                ts_ms: self.env.now_ms(),
+                actor: Actor::Daemon,
+                payload: EventPayload::LeaseExpired {
+                    holder: listed.holder,
+                },
+            };
+            // Renewed or gone since it was listed: leave it alone.
+            let Some((_, lease)) = self.with_store(|s| s.expire_lease(expiry))? else {
+                continue;
+            };
             if let (Some(pid), Some(start)) = (lease.pid, lease.pid_start) {
                 if start_ticks(pid) == Some(start) {
                     kill_group(pid);
                 }
             }
             let stage = Some(lease.stage_id.as_str());
-            self.append(
-                &lease.job_id,
-                stage,
-                EventPayload::LeaseExpired {
-                    holder: lease.holder.clone(),
-                },
-            )?;
             let events = self.with_store(|s| s.read_timeline(&lease.job_id))?;
             let view = fold_stages(&events)
                 .iter()
@@ -387,7 +401,8 @@ impl Worker<'_> {
                 continue;
             }
             if let Some(view) = view {
-                self.interrupt(
+                // The lease is already gone, so nothing may stop the requeue.
+                if let Err(e) = self.interrupt(
                     &Target {
                         job: &lease.job_id,
                         stage_id: &view.id,
@@ -397,7 +412,12 @@ impl Worker<'_> {
                     },
                     RetryCause::Crash,
                     "the daemon or the agent died and the lease expired",
-                )?;
+                ) {
+                    eprintln!(
+                        "recovery: interruption note for job {}: {e:#}",
+                        lease.job_id
+                    );
+                }
             }
             self.settle(
                 &lease.job_id,
@@ -554,9 +574,11 @@ impl Worker<'_> {
         let stage = Some(stage);
         match verdict {
             Verdict::Succeeded => {
-                self.append(job, stage, EventPayload::StageSucceeded {})?;
+                // A dropped result means the lease went before it was in: the
+                // stage runs again under another claim, which also ships it.
+                let recorded = self.try_append(job, stage, EventPayload::StageSucceeded {})?;
                 let events = self.with_store(|s| s.read_timeline(job))?;
-                if pipeline_done(&events) {
+                if recorded && pipeline_done(&events) {
                     match self.deliver(job, &events)? {
                         Ok(ship::Delivery::Done) => {
                             self.append(job, None, EventPayload::JobCompleted {})?;
