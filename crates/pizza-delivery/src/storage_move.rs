@@ -24,6 +24,7 @@ enum Item {
 /// Relative path to item; a path sorts after its parent.
 type Manifest = BTreeMap<PathBuf, Item>;
 
+const PENDING_MANIFEST: &str = ".pizza-delivery-pending-move.json";
 const CHUNK: usize = 1 << 16;
 const LEDGER_FILES: [&str; 3] = ["ledger.sqlite3", "ledger.sqlite3-wal", "ledger.sqlite3-shm"];
 
@@ -381,8 +382,8 @@ pub(super) fn move_with(
 ) -> Result<()> {
     let _data = lock(root, FlockOperation::NonBlockingLockExclusive)?;
     let mut data = DataDir::new(root);
-    apply_records(&mut data, |_| false)?;
     let mut records = load(root)?;
+    apply_records(&mut data, &records, |_| false);
     let name = location.name();
     let from = data.dir(location).to_owned();
 
@@ -472,26 +473,19 @@ pub(super) fn move_with(
     step();
     write_durably(&marker(&to, location), b"")?;
 
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
     let leftover = if manifest.is_empty() && !real_from.is_dir() {
         None
     } else {
-        let manifest_file = format!("moved-{name}-{stamp}.json");
+        let (stamp, manifest_file, aside) = unused_move_paths(root, location, &real_from)?;
         let listed: Vec<_> = manifest
             .iter()
             .map(|(path, item)| (path.as_os_str().as_bytes(), item))
             .collect();
-        step();
+        write_durably(
+            &root.join(PENDING_MANIFEST),
+            &serde_json::to_vec(&(name, stamp))?,
+        )?;
         write_durably(&root.join(&manifest_file), &serde_json::to_vec(&listed)?)?;
-        let aside = if location == Location::Ledger {
-            real_from.join(format!("ledger.sqlite3.moved-{stamp}"))
-        } else {
-            let mut name = real_from.clone().into_os_string();
-            name.push(format!(".pizza-old-{stamp}"));
-            PathBuf::from(name)
-        };
         Some(Leftover {
             path: real_from.clone(),
             aside,
@@ -588,26 +582,79 @@ fn settle_moves(data: &DataDir, records: &mut Records, out: &mut dyn Write) -> R
         step();
         save(root, records)?;
     }
-    sweep_unused(root, records)
+    recover_manifest(root, records)
 }
 
-/// Removes files of our own that a killed move left in the data directory.
-fn sweep_unused(root: &Path, records: &Records) -> Result<()> {
-    let used: Vec<&str> = records
-        .values()
-        .flat_map(|r| r.leftovers.iter().map(|l| l.manifest.as_str()))
-        .collect();
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let unused = name.starts_with("moved-") && !used.contains(&name);
-        if unused || name == "locations.partial" {
-            step();
-            remove_if_there(&entry.path())?;
+fn manifest_name(location: Location, stamp: u128) -> String {
+    format!("moved-{}-{stamp}.json", location.name())
+}
+
+/// Choose names that do not already belong to another move or an owner file.
+fn unused_move_paths(
+    root: &Path,
+    location: Location,
+    source: &Path,
+) -> Result<(u128, String, PathBuf)> {
+    let mut stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    loop {
+        let name = manifest_name(location, stamp);
+        let manifest = root.join(&name);
+        let aside = if location == Location::Ledger {
+            source.join(format!("ledger.sqlite3.moved-{stamp}"))
+        } else {
+            with_suffix(source, &format!(".pizza-old-{stamp}"))
+        };
+        let mut candidates = vec![manifest.with_extension("partial"), manifest, aside.clone()];
+        if location == Location::Ledger {
+            candidates.extend([with_suffix(&aside, "-wal"), with_suffix(&aside, "-shm")]);
         }
+        let mut occupied = false;
+        for path in candidates {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => occupied = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !occupied {
+            return Ok((stamp, name, aside));
+        }
+        stamp += 1;
     }
-    Ok(())
+}
+
+/// Only the pending journal can identify an unreferenced manifest as ours.
+fn recover_manifest(root: &Path, records: &Records) -> Result<()> {
+    let journal = root.join(PENDING_MANIFEST);
+    match std::fs::read(&journal) {
+        Ok(bytes) => {
+            let (name, stamp): (String, u128) = serde_json::from_slice(&bytes)?;
+            let location = Location::parse(&name).context("invalid pending move location")?;
+            let name = manifest_name(location, stamp);
+            let manifest = root.join(&name);
+            let used = records.values().any(|record| {
+                record
+                    .leftovers
+                    .iter()
+                    .any(|leftover| leftover.manifest == name)
+            });
+            step();
+            remove_if_there(&manifest.with_extension("partial"))?;
+            if !used {
+                remove_if_there(&manifest)?;
+            }
+            sync_parent(&journal)?;
+            step();
+            remove_if_there(&journal)?;
+            sync_parent(&journal)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    remove_if_there(&journal.with_extension("partial"))?;
+    remove_if_there(&root.join(RECORDS).with_extension("partial"))
 }
 
 /// Points git at worktrees that were moved.

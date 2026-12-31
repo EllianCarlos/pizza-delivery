@@ -2,6 +2,10 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
 use super::*;
+
+fn check(data: &DataDir) -> Result<()> {
+    super::check(data, load(data.root())?)
+}
 use crate::sqlite_store::SqliteStore;
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -50,7 +54,7 @@ fn error_of(result: Result<()>) -> String {
 
 fn data(root: &Path) -> Result<DataDir> {
     let mut data = DataDir::new(root);
-    apply_records(&mut data, |_| false)?;
+    apply_records(&mut data, &load(root)?, |_| false);
     Ok(data)
 }
 
@@ -407,7 +411,14 @@ fn assert_tidy(dir: &Path) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        for litter in [".pizza-old-", ".moved-", "moved-", "-copying-", "partial"] {
+        for litter in [
+            ".pizza-old-",
+            ".moved-",
+            "moved-",
+            "-copying-",
+            "pending-move",
+            "partial",
+        ] {
             assert!(!name.contains(litter), "left behind: {}", path.display());
         }
         if path.is_dir() && !path.is_symlink() && name != ".git" && name != "repo" {

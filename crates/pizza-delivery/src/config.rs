@@ -15,6 +15,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Where each kind of data lives; by default all under `data_dir`.
     pub locations: DataDir,
+    pub explicit_locations: Vec<Location>,
     pub space_limits: SpaceLimits,
     pub socket_path: PathBuf,
     pub agent_command: PathBuf,
@@ -199,12 +200,7 @@ impl Config {
                 .filter(|v| !v.is_empty())
                 .or_else(|| file.get(key).cloned().filter(|v| !v.is_empty()))
         };
-        let mut config = Self::from_lookup(get)?;
-        crate::storage::apply_records(&mut config.locations, |location| {
-            get(location.env_key()).is_some()
-        })
-        .map_err(|e| ConfigError::Invalid(format!("{e:#}")))?;
-        Ok(config)
+        Self::from_lookup(get)
     }
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
@@ -214,6 +210,7 @@ impl Config {
             .or_else(|| get("HOME").map(|h| PathBuf::from(h).join(".local/share/pizza-delivery")))
             .ok_or(ConfigError::NoDataDir)?;
         let mut locations = DataDir::new(data_dir.clone());
+        let mut explicit_locations = Vec::new();
         for location in Location::ALL {
             if let Some(dir) = get(location.env_key()).map(PathBuf::from) {
                 if !dir.is_absolute() {
@@ -223,6 +220,7 @@ impl Config {
                     )));
                 }
                 locations.set(location, dir);
+                explicit_locations.push(location);
             }
         }
         let megabytes = |key: &str, default: u64| match get(key) {
@@ -342,6 +340,7 @@ impl Config {
             routing_file,
             data_dir,
             locations,
+            explicit_locations,
             space_limits,
             socket_path,
             agent_command,

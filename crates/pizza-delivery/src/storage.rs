@@ -19,6 +19,8 @@ use rustix::fs::{FlockOperation, StatVfsMountFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::config::Config;
+
 const RECORDS: &str = "locations.json";
 const LOCK: &str = "data.lock";
 
@@ -95,8 +97,7 @@ fn sync_parent(path: &Path) -> std::io::Result<()> {
 }
 
 /// Points every location without an explicit setting at where it was last used.
-pub fn apply_records(data: &mut DataDir, explicit: impl Fn(Location) -> bool) -> Result<()> {
-    let records = load(data.root())?;
+fn apply_records(data: &mut DataDir, records: &Records, explicit: impl Fn(Location) -> bool) {
     for location in Location::ALL {
         if let Some(record) = records.get(location.name()) {
             if location == Location::Worktrees {
@@ -107,7 +108,6 @@ pub fn apply_records(data: &mut DataDir, explicit: impl Fn(Location) -> bool) ->
             }
         }
     }
-    Ok(())
 }
 
 fn marker(dir: &Path, location: Location) -> PathBuf {
@@ -210,12 +210,10 @@ fn unusable(dir: &Path, location: Location) -> Option<String> {
     ))
 }
 
-/// Refuses to use the data when a location is wrong, and remembers new ones.
-/// Run by everything that writes data, before it writes.
-pub fn check(data: &DataDir) -> Result<()> {
+/// Validate the configured locations and report which ones need registering.
+fn validate(data: &DataDir, records: &Records) -> Result<Vec<Location>> {
     refuse_nesting(data)?;
-    let mut records = load(data.root())?;
-    let before = records.clone();
+    let mut new_locations = Vec::new();
     for location in Location::ALL {
         let name = location.name();
         let dir = data.dir(location);
@@ -250,9 +248,34 @@ pub fn check(data: &DataDir) -> Result<()> {
             if let Some(problem) = unwritable(dir) {
                 bail!("{name} location {} {problem}", dir.display());
             }
-            write_durably(&marker(dir, location), b"")?;
-            records.entry(name.to_owned()).or_default().path = Some(dir.to_owned());
+            new_locations.push(location);
         }
+    }
+    Ok(new_locations)
+}
+
+fn resolve_locations(config: &Config, records: &Records) -> DataDir {
+    let mut data = config.locations.clone();
+    apply_records(&mut data, records, |location| {
+        config.explicit_locations.contains(&location)
+    });
+    data
+}
+
+/// Autostart checks locations under the data lock before launching a daemon.
+pub fn preflight(config: &Config) -> Result<()> {
+    let _data = lock(&config.data_dir, FlockOperation::NonBlockingLockShared)?;
+    let records = load(&config.data_dir)?;
+    validate(&resolve_locations(config, &records), &records)?;
+    Ok(())
+}
+
+fn check(data: &DataDir, mut records: Records) -> Result<()> {
+    let before = records.clone();
+    for location in validate(data, &records)? {
+        let dir = data.dir(location);
+        write_durably(&marker(dir, location), b"")?;
+        records.entry(location.name().to_owned()).or_default().path = Some(dir.to_owned());
     }
     // A move killed right after its switch leaves git to be told.
     moving::repair(data, &mut records, &mut std::io::stderr())?;
@@ -405,12 +428,15 @@ impl Drop for DataLock {
 
 fn lock(root: &Path, operation: FlockOperation) -> Result<DataLock> {
     std::fs::create_dir_all(root).context("create data directory")?;
-    let path = root.join(LOCK);
+    lock_file(&root.join(LOCK), operation)
+}
+
+fn lock_file(path: &Path, operation: FlockOperation) -> Result<DataLock> {
     let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)
+        .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
     rustix::fs::flock(&file, operation).map_err(|_| {
         anyhow!("the data is in use by a daemon, a conciliate run or a move; stop it first")
@@ -418,8 +444,19 @@ fn lock(root: &Path, operation: FlockOperation) -> Result<DataLock> {
     Ok(DataLock { file })
 }
 
-pub fn lock_for_use(root: &Path) -> Result<DataLock> {
-    lock(root, FlockOperation::NonBlockingLockShared)
+/// A shared data lock excludes moves for the lifetime of the caller. The
+/// registry lock serializes startup changes between concurrent data users.
+pub fn begin_use(config: &Config) -> Result<(Config, DataLock)> {
+    let data = lock(&config.data_dir, FlockOperation::NonBlockingLockShared)?;
+    let _registry = lock_file(
+        &config.data_dir.join("locations.lock"),
+        FlockOperation::LockExclusive,
+    )?;
+    let mut config = config.clone();
+    let records = load(&config.data_dir)?;
+    config.locations = resolve_locations(&config, &records);
+    check(&config.locations, records)?;
+    Ok((config, data))
 }
 
 #[path = "storage_move.rs"]

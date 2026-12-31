@@ -64,8 +64,7 @@ pub fn run(config: &Config) -> Result<()> {
         Bound::Listener(l) => l,
         Bound::AlreadyRunning => return Ok(()),
     };
-    let _data = crate::storage::lock_for_use(&config.data_dir)?;
-    crate::storage::check(&config.locations)?;
+    let (config, _data) = crate::storage::begin_use(config)?;
     let trust = load_trust(&config.trust_path)?;
     ensure_compatible(
         &trust,
@@ -79,7 +78,7 @@ pub fn run(config: &Config) -> Result<()> {
             engram_db: config.engram_db.clone(),
         },
     };
-    serve(listener, store, Arc::new(env), config)
+    serve(listener, store, Arc::new(env), &config)
 }
 
 /// The daemon's environment: the system clock and ids, plus a repository

@@ -163,3 +163,60 @@ fn low_space_keeps_a_new_job_queued_and_says_why() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn moving_artifacts_preserves_unrelated_files_in_the_data_directory() -> TestResult {
+    let disk = TempDir::new()?;
+    let h = Harness::new()?;
+    let root = h.data_dir();
+    std::fs::create_dir_all(root.join("jobs"))?;
+    std::fs::write(root.join("jobs/report.txt"), "artifact")?;
+    let unrelated = [
+        ("moved-owner-notes.txt", "owner notes"),
+        ("moved-artifacts-42.json", "an older owner export"),
+        ("moved-artifacts-43.partial", "an unfinished owner export"),
+    ];
+    for (name, contents) in unrelated {
+        std::fs::write(root.join(name), contents)?;
+    }
+    std::fs::create_dir(root.join("moved-archive"))?;
+
+    let destination = disk.path().join("artifacts");
+    move_data(&h, "artifacts", &destination)?;
+    move_data(&h, "artifacts", &destination)?;
+
+    assert_eq!(
+        std::fs::read_to_string(destination.join("report.txt"))?,
+        "artifact"
+    );
+    assert!(!root.join("jobs").exists());
+    for (name, contents) in unrelated {
+        assert_eq!(std::fs::read_to_string(root.join(name))?, contents);
+    }
+    assert!(root.join("moved-archive").is_dir());
+    Ok(())
+}
+
+#[test]
+fn autostart_waits_for_the_data_lock_before_registering_a_location() -> TestResult {
+    let disk = TempDir::new()?;
+    let h = Harness::new()?.with_env("PIZZA_DELIVERY_ARTIFACTS_DIR", &text(disk.path()));
+    let root = h.data_dir();
+    std::fs::create_dir_all(&root)?;
+    let lock = std::fs::File::create(root.join("data.lock"))?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+
+    let status = h.run(&["status"])?;
+
+    assert_eq!(std::fs::read_dir(disk.path())?.count(), 0);
+    assert!(!root.join("locations.json").exists());
+    assert_ne!(status.code, 0);
+    assert!(status.stderr.contains("in use"), "{}", status.stderr);
+
+    drop(lock);
+    let status = h.run(&["status"])?;
+    assert_eq!(status.code, 0, "{}", status.stderr);
+    assert!(root.join("locations.json").is_file());
+    assert!(disk.path().join(".pizza-delivery-artifacts").is_file());
+    Ok(())
+}

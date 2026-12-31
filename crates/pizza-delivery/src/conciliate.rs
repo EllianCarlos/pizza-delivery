@@ -561,8 +561,7 @@ pub fn execute(config: &Config, repo: Option<PathBuf>, dry_run: bool) -> Result<
         return Ok(());
     }
     let id = sys.repo_id(&repo)?;
-    let _data = crate::storage::lock_for_use(&config.data_dir)?;
-    crate::storage::check(&config.locations)?;
+    let (config, _data) = crate::storage::begin_use(config)?;
     let locks = LockDir::new(config.data_dir.join("conciliate-locks"), LOCK_TTL_MS);
     let owner = format!("conciliate@{}", std::process::id());
     let now = system_now_ms();
