@@ -7,7 +7,7 @@ Autonomous prompt queue: `pizza-delivery "<prompt>"` enqueues a job that local A
 After the review stage passes, the daemon marks the job's PR ready and merges it with `gh pr merge --merge` (a merge commit, never a rebase-merge). It merges only when all of these hold; otherwise the PR stays open and a `pr-not-merged` ledger event records the reason (shown in the job detail's event list):
 
 - the plan had a review stage and its final report has no blocking findings;
-- the diff does not trip the diff policy (CI workflows, git hooks, `.envrc`, devenv or flake files, install scripts); those PRs stay labelled drafts;
+- the diff does not trip the diff policy (CI workflows, git hooks, `.envrc`, devenv or flake files, install scripts); those PRs are not auto-merged, and the ones the daemon opens stay labelled drafts;
 - CI checks pass and the PR's mergeable state is clean (pending checks are awaited for up to 20 minutes);
 - for a follow-up job, the parent job's PR is already merged (stacked PRs merge dependencies first).
 
