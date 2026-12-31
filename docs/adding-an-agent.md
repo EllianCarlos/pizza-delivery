@@ -16,8 +16,9 @@ Each agent CLI is one `AgentDefinition` in `crates/pizza-delivery-core/src/agent
 | `name` | The `adapter` value in the routing file, and the fixtures directory. |
 | `capabilities` | What stages may require: skills, resume, subagents, structured quota. |
 | `command` | Arguments for one headless run of a prompt, on a model when given. |
+| `usage` | `Parsed` when `classify` reads token counts, else `Unknown`. The contract test checks that a parsed agent shows tokens in its successful recordings and an unknown one reports none. |
 | `mcp_config_flag` | Flag that takes the MCP config file, if the CLI has one. |
-| `classify` | Reads a finished run: usage, session id, quota state and errors. A CLI whose output is not parsed uses `reactive::classify` with its own rules, which reports no usage. |
+| `classify` | Reads a finished run: usage, session id, quota state and errors. A CLI whose output says nothing structured about failures uses `reactive::classify` with its own rules, and adds its own usage reading on top. |
 | `models` | How to list models, which bare job `model` names it runs, its default per stage, and whether the model decider's pick applies. |
 | `triage_hint` | When triage should choose it. **Not used yet.** |
 | `suitable_stages` | Stages it suits. **Not used by triage or the router yet.** |
@@ -25,3 +26,16 @@ Each agent CLI is one `AgentDefinition` in `crates/pizza-delivery-core/src/agent
 | `sandbox` | Home paths and hosts the CLI needs. **Not applied yet**, and not verified in a sandbox. |
 
 Names of particular models in the web form (`web/src/options.ts`) are suggestions, not part of a definition. The built-in `claude` agent, the triage runner and the `fast`, `balanced` and `deep` aliases still name Claude as the default agent.
+
+## Token usage
+
+`Usage` splits input into fresh, cache write and cache read, and gives output, the reasoning part of it, and cost. `input_tokens` is all input and `output_tokens` all output. A count the CLI does not report stays unset, which means unknown, never zero. `quality` says whether the counts were reported by the agent, estimated from partial output, or are unknown.
+
+| Agent | What the counts mean |
+| --- | --- |
+| claude | The last `modelUsage`, a running total over every `result` line, subagents included. Without it, every `result.usage` added up; without a result, the messages (estimated). |
+| agy | `cache_read_tokens` is beside `input_tokens`; `thinking_tokens` is part of `output_tokens`. No cache write or cost. |
+| opencode | Every `step_finish` added up; `reasoning` and the cache counts are beside `input` and `output`. A cost of 0 means no price: unknown. |
+| hermes | Unknown. |
+
+After a parser fix, `pizza-delivery backfill-usage` reads saved output again and records `usage-backfilled` events. Old events are not edited, and a second run adds nothing. Runs that saved no output (memorize and triage runs from before they were recorded, and runs that never finished) stay unknown.

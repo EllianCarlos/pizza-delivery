@@ -1,4 +1,6 @@
-use super::{model_flag, reactive, strings, AgentDefinition, Limits, Models, SandboxNeeds};
+use super::{
+    model_flag, reactive, strings, AgentDefinition, Limits, Models, SandboxNeeds, UsageSupport,
+};
 use crate::classify::{Classified, RawRun};
 use crate::routing::Capability;
 
@@ -25,6 +27,7 @@ pub(super) const DEFINITION: AgentDefinition = AgentDefinition {
     name: "hermes",
     capabilities: &[Capability::Resume],
     command,
+    usage: UsageSupport::Unknown,
     mcp_config_flag: None,
     classify,
     models: Models {

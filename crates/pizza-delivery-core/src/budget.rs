@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::backfill::effective;
 use crate::event::{Event, EventPayload};
 use crate::triage::{Feedback, PlannedStage};
 
@@ -146,7 +147,7 @@ pub fn estimate_overrun(estimates: &[StageEstimate], cap: u64) -> Option<Feedbac
 }
 
 pub fn actual_total(events: &[Event]) -> u64 {
-    events
+    effective(events)
         .iter()
         .map(|e| match &e.payload {
             EventPayload::StageBudgetRecorded {
@@ -172,7 +173,7 @@ fn costed_stages(events: &[Event]) -> Vec<&str> {
 }
 
 pub fn actual_cost_microusd(events: &[Event]) -> u64 {
-    events
+    effective(events)
         .iter()
         .map(|e| match &e.payload {
             EventPayload::AgentFinished { usage } => usage.cost_microusd.unwrap_or(0),
@@ -186,6 +187,7 @@ fn dollars(microusd: u64) -> String {
 }
 
 pub fn actual_overrun(events: &[Event], cap: &Cap) -> Option<Feedback> {
+    let events = &*effective(events);
     let over = |text: String| Some(Feedback::new("budget", "high", text, None));
     let Some(cap_usd) = cap.microusd else {
         let total = actual_total(events);
@@ -234,7 +236,7 @@ pub fn estimate_for(events: &[Event], stage: &str) -> Option<StageEstimate> {
 }
 
 pub fn samples(events: &[Event]) -> Vec<Sample> {
-    events
+    effective(events)
         .iter()
         .filter_map(|e| match &e.payload {
             EventPayload::StageBudgetRecorded {

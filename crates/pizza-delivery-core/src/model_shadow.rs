@@ -185,6 +185,7 @@ pub struct Ran {
 
 /// The model each stage last ran on, and its cost summed over attempts.
 pub fn actual_runs(events: &[Event]) -> Vec<Ran> {
+    let events = &*crate::backfill::effective(events);
     let stage_of = |id: &str| {
         events.iter().find_map(|e| match &e.payload {
             EventPayload::StagePlanned { name, .. } if e.stage_id.as_deref() == Some(id) => {

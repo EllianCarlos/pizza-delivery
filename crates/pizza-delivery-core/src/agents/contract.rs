@@ -4,9 +4,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::agents::{AdapterKind, CommandRequest};
+use crate::agents::{AdapterKind, CommandRequest, UsageSupport};
 use crate::classify::{classify, Failure, RawRun};
 use crate::routing::{stage_capabilities, CHECKED_STAGES};
+use crate::usage::{Usage, UsageQuality};
 
 struct Recording {
     case: String,
@@ -69,6 +70,42 @@ fn every_agent_reads_its_recorded_output() -> std::io::Result<()> {
         for r in &recorded {
             let failed = classify(kind, &r.run(), None).failure.is_some();
             assert_eq!(failed, r.exit_code != Some(0), "{name}/{}", r.case);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_agent_shows_its_usage_or_declares_it_unknown() -> std::io::Result<()> {
+    for &kind in AdapterKind::ALL {
+        let def = kind.definition();
+        let name = def.name;
+        let mut tokens = 0;
+        for r in &recordings(name)? {
+            let usage = classify(kind, &r.run(), None).usage;
+            let case = format!("{name}/{}", r.case);
+            match def.usage {
+                UsageSupport::Unknown => {
+                    assert_eq!(usage, Usage::default(), "{case}");
+                }
+                UsageSupport::Parsed if r.exit_code == Some(0) && !r.case.ends_with("probe") => {
+                    assert_eq!(usage.quality, UsageQuality::Reported, "{case}");
+                    let (input, output) = (usage.input_tokens, usage.output_tokens);
+                    assert!(input.is_some() && output.is_some(), "{case}: {usage:?}");
+                    let parts = [
+                        usage.fresh_input_tokens,
+                        usage.cache_write_tokens,
+                        usage.cache_read_tokens,
+                    ];
+                    assert_eq!(input, Some(parts.iter().flatten().sum()), "{case}");
+                    assert!(usage.reasoning_tokens <= output, "{case}");
+                    tokens += input.unwrap_or(0) + output.unwrap_or(0);
+                }
+                UsageSupport::Parsed => {}
+            }
+        }
+        if def.usage == UsageSupport::Parsed {
+            assert!(tokens > 0, "{name}: no recorded run shows any tokens");
         }
     }
     Ok(())

@@ -137,6 +137,7 @@ fn with_deps<T>(
         agent,
         cwd: config.data_dir.clone(),
         grace: Duration::from_millis(config.kill_grace_ms),
+        run: Default::default(),
     };
     let engram = EngramSource {
         command: config.engram_command.clone(),

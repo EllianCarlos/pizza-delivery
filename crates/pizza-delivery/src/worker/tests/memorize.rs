@@ -362,6 +362,35 @@ fn a_failed_job_is_memorized_too() -> Result<()> {
 }
 
 #[test]
+fn the_memorize_run_records_what_it_spent() -> Result<()> {
+    let mut run = plan(NIX_PLAN);
+    run.stdout = "{\"type\":\"result\",\"total_cost_usd\":0.01,\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}\n";
+    let mut rig = Rig::new(vec![good(), run])?;
+    install_memory(&mut rig)?;
+
+    rig.worker().tick()?;
+
+    let guard = acquire(&rig.store, "store")?;
+    let job = guard.list_jobs()?.remove(0);
+    let recorded: Vec<_> = guard
+        .read_timeline(&job.id)?
+        .into_iter()
+        .filter(|e| e.stage_id.is_none())
+        .filter_map(|e| match e.payload {
+            EventPayload::AgentFinished { usage } => {
+                Some((usage.agent, usage.input_tokens, usage.output_tokens))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![(Some("claude".to_owned()), Some(7), Some(3))]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_memorize_failure_never_blocks_the_job() -> Result<()> {
     let mut rig = Rig::new(vec![good()])?;
     install_memory(&mut rig)?;

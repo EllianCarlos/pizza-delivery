@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::usage::Usage;
+use crate::usage::{Counts, Usage, UsageQuality};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -81,33 +81,87 @@ fn text(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
-fn sum(values: &[Option<u64>]) -> Option<u64> {
-    values
-        .iter()
-        .flatten()
-        .copied()
-        .fold(None, |acc, n| Some(acc.unwrap_or(0) + n))
+/// One usage object, under the key names the object uses.
+fn counts_of(counters: &Value, keys: [&str; 4]) -> Option<Counts> {
+    let [fresh, write, read, output] = keys.map(|k| counters.get(k).and_then(Value::as_u64));
+    (fresh.is_some() || output.is_some()).then(|| Counts {
+        fresh: fresh.unwrap_or(0),
+        cache_write: write,
+        cache_read: read,
+        output: output.unwrap_or(0),
+        reasoning: None,
+    })
 }
 
-fn usage_of(init: Option<&Value>, result: Option<&Value>) -> Usage {
-    let counters = result.and_then(|r| r.get("usage"));
-    let count = |key: &str| counters.and_then(|u| u.get(key)).and_then(Value::as_u64);
-    Usage {
-        model: init.and_then(|i| text(i, "model")),
-        input_tokens: sum(&[
-            count("input_tokens"),
-            count("cache_creation_input_tokens"),
-            count("cache_read_input_tokens"),
-        ]),
-        output_tokens: count("output_tokens"),
-        cost_microusd: result
-            .and_then(|r| r.get("total_cost_usd"))
-            .and_then(Value::as_f64)
-            .map(|usd| (usd * 1_000_000.0).round() as u64),
-        wall_ms: None,
-        agent: None,
-        candidate_position: None,
+fn add_up(all: impl Iterator<Item = Counts>) -> Option<Counts> {
+    let add = |a: Option<u64>, b: Option<u64>| b.map(|b| a.unwrap_or(0) + b).or(a);
+    all.reduce(|a, b| Counts {
+        fresh: a.fresh + b.fresh,
+        cache_write: add(a.cache_write, b.cache_write),
+        cache_read: add(a.cache_read, b.cache_read),
+        output: a.output + b.output,
+        reasoning: None,
+    })
+}
+
+const USAGE_KEYS: [&str; 4] = [
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "output_tokens",
+];
+
+const MODEL_USAGE_KEYS: [&str; 4] = [
+    "inputTokens",
+    "cacheCreationInputTokens",
+    "cacheReadInputTokens",
+    "outputTokens",
+];
+
+/// A run may write several `result` lines. `modelUsage` is the running total of
+/// the whole run, subagents included, while each line's `usage` covers only its
+/// own turns: take the last `modelUsage`, else add up every `usage`. A run cut
+/// off before any result is estimated from its messages.
+fn tokens_of(lines: &[Value]) -> Option<(Counts, UsageQuality)> {
+    let typed = |ty: &'static str| {
+        lines
+            .iter()
+            .filter(move |v| v.get("type").and_then(Value::as_str) == Some(ty))
+    };
+    let by_model = typed("result").rev().find_map(|r| {
+        let models = r.get("modelUsage")?.as_object()?;
+        add_up(
+            models
+                .values()
+                .filter_map(|m| counts_of(m, MODEL_USAGE_KEYS)),
+        )
+    });
+    let reported = by_model
+        .or_else(|| add_up(typed("result").filter_map(|r| counts_of(r.get("usage")?, USAGE_KEYS))));
+    if let Some(counts) = reported {
+        return Some((counts, UsageQuality::Reported));
     }
+    // One message is written once per content block, with the same usage.
+    let messages: std::collections::BTreeMap<&str, &Value> = typed("assistant")
+        .filter_map(|v| {
+            let message = v.get("message")?;
+            Some((message.get("id")?.as_str()?, message.get("usage")?))
+        })
+        .collect();
+    add_up(messages.values().filter_map(|u| counts_of(u, USAGE_KEYS)))
+        .map(|counts| (counts, UsageQuality::Estimated))
+}
+
+fn usage_of(lines: &[Value]) -> Usage {
+    let mut usage = tokens_of(lines)
+        .map(|(counts, quality)| Usage::counted(counts, quality))
+        .unwrap_or_default();
+    usage.model = init(lines).and_then(|i| text(i, "model"));
+    usage.cost_microusd = of_type(lines, "result")
+        .and_then(|r| r.get("total_cost_usd"))
+        .and_then(Value::as_f64)
+        .map(|usd| (usd * 1_000_000.0).round() as u64);
+    usage
 }
 
 fn outcome_of(result: Option<&Value>) -> Outcome {
@@ -140,7 +194,7 @@ pub fn parse_stream(stdout: &str) -> AgentRun {
         session_id: result
             .and_then(|r| text(r, "session_id"))
             .or_else(|| init.and_then(|i| text(i, "session_id"))),
-        usage: usage_of(init, result),
+        usage: usage_of(&lines),
         outcome: outcome_of(result),
         rate_limit: rate_limit_of(&lines),
         api_error_status: result

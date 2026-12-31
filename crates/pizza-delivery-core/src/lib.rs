@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod api;
+pub mod backfill;
 pub mod budget;
 pub mod classify;
 pub use agents::claude::stream as claude;

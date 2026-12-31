@@ -81,6 +81,12 @@ pub enum EventPayload {
     AgentFinished {
         usage: Usage,
     },
+    /// Usage read again from a run's saved output, replacing what the
+    /// `agent-finished` event `of` recorded. See [`crate::backfill`].
+    UsageBackfilled {
+        of: String,
+        usage: Usage,
+    },
     ToolCalled {
         name: String,
         summary: String,
@@ -267,6 +273,7 @@ impl EventPayload {
             EventPayload::StageStarted { .. } => "stage-started",
             EventPayload::AgentInvoked { .. } => "agent-invoked",
             EventPayload::AgentFinished { .. } => "agent-finished",
+            EventPayload::UsageBackfilled { .. } => "usage-backfilled",
             EventPayload::ToolCalled { .. } => "tool-called",
             EventPayload::QuotaSignal { .. } => "quota-signal",
             EventPayload::AgentFellBack { .. } => "agent-fell-back",

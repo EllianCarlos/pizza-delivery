@@ -1,6 +1,7 @@
 mod access;
 mod agent;
 mod assets;
+mod backfill;
 mod client;
 mod conciliate;
 mod conciliate_lock;
@@ -234,6 +235,15 @@ enum Command {
         /// Path substring (repeatable)
         #[arg(long)]
         path: Vec<String>,
+    },
+    /// Read saved agent output again and record corrected token usage
+    BackfillUsage {
+        /// Ledger to correct [default: the one in the data directory]
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+        /// Directory the saved output is read from [default: the data directory]
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
     /// Merge main into clean open pizza PR branches and report conflicts
     Conciliate {
@@ -672,6 +682,17 @@ fn run(cli: Cli) -> ProcessExitCode {
             }
         },
         Some(Command::Conciliate { repo, dry_run }) => run_conciliate(&config, repo, dry_run),
+        Some(Command::BackfillUsage { ledger, data_dir }) => {
+            let data_dir = data_dir.unwrap_or_else(|| config.data_dir.clone());
+            let ledger = ledger.unwrap_or_else(|| config.db_path());
+            match backfill::run(&config, &ledger, &data_dir) {
+                Ok(()) => exit(ExitCode::Success),
+                Err(e) => {
+                    eprintln!("error: {e:#}");
+                    exit(ExitCode::General)
+                }
+            }
+        }
         Some(Command::Insights {
             json,
             file_issues,

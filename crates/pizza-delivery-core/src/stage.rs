@@ -89,6 +89,7 @@ pub struct ClaimPlan {
 }
 
 pub fn fold_stages(events: &[Event]) -> Vec<StageView> {
+    let events = &*crate::backfill::effective(events);
     // Once the job finished, the stages stay as they were: late events from
     // a stale run must not move them. After a cancel only the running
     // stage's own failure still lands, since the worker records it after.

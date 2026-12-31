@@ -1,4 +1,5 @@
 use super::*;
+use pizza_delivery_core::classify::{classify, RawRun};
 
 impl Worker<'_> {
     pub(super) fn memorize_if_due(&self, job: &JobId) {
@@ -210,7 +211,7 @@ impl Worker<'_> {
         );
         let mut ran = false;
         for candidate in &routed.candidates {
-            let Some((_, agent)) = self.fleet.get(&candidate.agent) else {
+            let Some((kind, agent)) = self.fleet.get(&candidate.agent) else {
                 continue;
             };
             self.append(
@@ -238,7 +239,23 @@ impl Worker<'_> {
                 mcp_config: None,
                 max_cost_usd: None,
             };
-            if agent.run(&invocation, &mut |_| {}).is_ok() {
+            let started = self.env.now_ms();
+            if let Ok(output) = agent.run(&invocation, &mut |_| {}) {
+                let mut usage = classify(
+                    kind,
+                    &RawRun {
+                        exit_code: output.exit_code,
+                        stdout: &output.stdout,
+                        stderr: &output.stderr,
+                        timed_out: output.timed_out,
+                    },
+                    None,
+                )
+                .usage;
+                usage.wall_ms = u64::try_from(self.env.now_ms() - started).ok();
+                usage.model = usage.model.or_else(|| candidate.model.clone());
+                usage.agent = Some(candidate.agent.clone());
+                self.append(job, None, EventPayload::AgentFinished { usage })?;
                 ran = true;
                 break;
             }

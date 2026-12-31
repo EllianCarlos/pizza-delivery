@@ -5,7 +5,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use pizza_delivery_core::agents::AdapterKind;
 use pizza_delivery_core::budget::{estimate_overrun, estimate_plan, samples, Defaults, Sample};
+use pizza_delivery_core::classify::{classify, RawRun};
 use pizza_delivery_core::context::{assemble_context, Context, Section, CONTEXT_CAP_BYTES};
 use pizza_delivery_core::event::{Actor, EventPayload};
 use pizza_delivery_core::job::JobState;
@@ -14,6 +16,7 @@ use pizza_delivery_core::triage::{
     conclude_with, github_slugs, parse_choice, remote_slug, reply_text, resolve_repo,
     tiebreak_prompt, Candidate, Outcome, Project, Triage, TriageOptions,
 };
+use pizza_delivery_core::usage::Usage;
 use pizza_delivery_core::{Job, JobId, NewEvent, Store, StoreError};
 use sha2::{Digest, Sha256};
 
@@ -42,6 +45,15 @@ pub trait ProjectIndex: Send + Sync {
 
 pub trait TieBreaker: Send + Sync {
     fn choose(&self, prompt: &str, top: &[Candidate]) -> Option<usize>;
+    /// The agent run behind the last choice, if one ran, to be recorded.
+    fn take_run(&self) -> Option<TieRun> {
+        None
+    }
+}
+
+pub struct TieRun {
+    pub prompt_sha256: String,
+    pub usage: Usage,
 }
 
 pub trait ContextSource: Send + Sync {
@@ -58,6 +70,7 @@ pub struct Deps<'a> {
 pub struct Report {
     pub outcome: Outcome,
     pub context: Option<Context>,
+    pub tie_run: Option<TieRun>,
 }
 
 pub fn analyze(
@@ -100,7 +113,11 @@ pub fn analyze(
             .collect();
         assemble_context(&sections, CONTEXT_CAP_BYTES)
     });
-    Report { outcome, context }
+    Report {
+        outcome,
+        context,
+        tie_run: deps.tie_breaker.take_run(),
+    }
 }
 
 pub struct Triager<'a> {
@@ -167,6 +184,21 @@ impl Triager<'_> {
     }
 
     fn record(&self, job: &Job, report: &Report) -> Result<()> {
+        if let Some(run) = &report.tie_run {
+            let agent = AdapterKind::Claude.definition().name.to_owned();
+            self.append(
+                &job.id,
+                EventPayload::AgentInvoked {
+                    agent: agent.clone(),
+                    template: "triage".to_owned(),
+                    version: 1,
+                    prompt_sha256: run.prompt_sha256.clone(),
+                },
+            )?;
+            let mut usage = run.usage.clone();
+            usage.agent = Some(agent);
+            self.append(&job.id, EventPayload::AgentFinished { usage })?;
+        }
         if let (Some(context), Some(_)) = (&report.context, &report.outcome.triage) {
             self.record_context(&job.id, context)?;
         }
@@ -402,12 +434,15 @@ pub struct AgentTieBreaker<'a> {
     pub agent: &'a dyn Agent,
     pub cwd: PathBuf,
     pub grace: Duration,
+    pub run: Mutex<Option<TieRun>>,
 }
 
 impl TieBreaker for AgentTieBreaker<'_> {
     fn choose(&self, prompt: &str, top: &[Candidate]) -> Option<usize> {
+        let text = tiebreak_prompt(prompt, top);
+        let prompt_sha256 = sha256_hex(text.as_bytes());
         let invocation = Invocation {
-            prompt: tiebreak_prompt(prompt, top),
+            prompt: text,
             model: None,
             cwd: self.cwd.clone(),
             handoff_path: self.cwd.join("tie-break-handoff.md"),
@@ -419,10 +454,30 @@ impl TieBreaker for AgentTieBreaker<'_> {
             max_cost_usd: None,
         };
         let output = self.agent.run(&invocation, &mut |_| {}).ok()?;
+        let classified = classify(
+            AdapterKind::Claude,
+            &RawRun {
+                exit_code: output.exit_code,
+                stdout: &output.stdout,
+                stderr: &output.stderr,
+                timed_out: output.timed_out,
+            },
+            None,
+        );
+        if let Ok(mut run) = self.run.lock() {
+            *run = Some(TieRun {
+                prompt_sha256,
+                usage: classified.usage,
+            });
+        }
         if output.timed_out {
             return None;
         }
         parse_choice(&reply_text(&output.stdout), top.len())
+    }
+
+    fn take_run(&self) -> Option<TieRun> {
+        self.run.lock().ok()?.take()
     }
 }
 
@@ -565,6 +620,39 @@ mod tests {
         let repo = report.outcome.triage.map(|t| t.repo);
         assert_eq!(repo.as_ref().map(|r| r.path.as_str()), Some("/p/website"));
         assert_eq!(repo.map(|r| r.confidence), Some(100));
+    }
+
+    use crate::agent::AgentOutput;
+
+    struct Replies(&'static str);
+
+    impl Agent for Replies {
+        fn run(&self, _: &Invocation, _: &mut dyn FnMut(u32)) -> Result<AgentOutput> {
+            Ok(AgentOutput {
+                stdout: self.0.to_owned(),
+                stderr: String::new(),
+                exit_code: Some(0),
+                timed_out: false,
+            })
+        }
+    }
+
+    #[test]
+    fn the_tie_break_run_is_kept_with_what_it_spent() {
+        let tie = AgentTieBreaker {
+            agent: &Replies(
+                r#"{"type":"result","result":"1","usage":{"input_tokens":7,"output_tokens":3}}"#,
+            ),
+            cwd: PathBuf::from("."),
+            grace: Duration::from_secs(1),
+            run: Default::default(),
+        };
+
+        tie.choose("which one", &[]);
+
+        let spent = tie.take_run().and_then(|r| r.usage.total_tokens());
+        assert_eq!(spent, Some(10));
+        assert!(tie.take_run().is_none(), "a run is recorded once");
     }
 
     struct Choose(Option<usize>);

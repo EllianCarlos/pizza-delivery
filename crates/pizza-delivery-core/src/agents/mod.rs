@@ -15,6 +15,8 @@ mod reactive;
 
 #[cfg(test)]
 mod contract;
+#[cfg(test)]
+mod usage_tests;
 
 /// Declares [`AdapterKind`] from the list of definition modules, so a variant
 /// cannot exist without a definition or be left out of [`AdapterKind::ALL`].
@@ -63,6 +65,8 @@ pub struct AgentDefinition {
     pub capabilities: &'static [Capability],
     /// Arguments that run one prompt headless, on `model` when given.
     pub command: fn(prompt: &str, model: Option<&str>) -> Vec<String>,
+    /// Whether `classify` reads token counts from this CLI's output.
+    pub usage: UsageSupport,
     /// Flag that hands the CLI an MCP config file, if it takes one.
     pub mcp_config_flag: Option<&'static str>,
     /// Reads a finished run: usage, session id, quota state and errors.
@@ -76,6 +80,13 @@ pub struct AgentDefinition {
     pub limits: Limits,
     /// What a sandbox would have to allow. Not applied yet.
     pub sandbox: SandboxNeeds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageSupport {
+    Parsed,
+    /// The CLI's output carries no counts we can read: usage stays unknown.
+    Unknown,
 }
 
 pub struct Models {

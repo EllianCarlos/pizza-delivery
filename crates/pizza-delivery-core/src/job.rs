@@ -310,6 +310,13 @@ mod tests {
                 },
             ),
             (
+                "usage-backfilled",
+                EventPayload::UsageBackfilled {
+                    of: "E1".to_owned(),
+                    usage: Default::default(),
+                },
+            ),
+            (
                 "quota-signal",
                 EventPayload::QuotaSignal {
                     agent: "claude".into(),

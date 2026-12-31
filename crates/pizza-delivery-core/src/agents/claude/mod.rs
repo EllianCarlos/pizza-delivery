@@ -1,6 +1,6 @@
 pub mod stream;
 
-use super::{model_flag, strings, AgentDefinition, Limits, Models, SandboxNeeds};
+use super::{model_flag, strings, AgentDefinition, Limits, Models, SandboxNeeds, UsageSupport};
 use crate::classify::{
     client_error, mentions_quota, overloaded, Classified, Failure, Observation, RawRun,
 };
@@ -122,6 +122,7 @@ pub(super) const DEFINITION: AgentDefinition = AgentDefinition {
         Capability::StructuredQuota,
     ],
     command,
+    usage: UsageSupport::Parsed,
     mcp_config_flag: Some("--mcp-config"),
     classify,
     models: Models {

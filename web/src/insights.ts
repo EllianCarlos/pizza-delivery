@@ -25,8 +25,8 @@ export type StageStat = {
   total_ms: number;
   avg_ms: number;
   max_ms: number;
-  tokens: number;
-  cost_microusd: number;
+  tokens: number | null;
+  cost_microusd: number | null;
 };
 
 export type LeaseExpiries = { holder: string; count: number; jobs: string[] };

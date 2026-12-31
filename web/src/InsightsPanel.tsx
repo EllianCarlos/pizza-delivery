@@ -60,8 +60,8 @@ export function InsightsPanel({ api }: { api: Api }) {
           { id: "runs", header: "Runs", cell: (s) => s.runs },
           { id: "avg", header: "Average", cell: (s) => seconds(s.avg_ms) },
           { id: "max", header: "Longest", cell: (s) => seconds(s.max_ms) },
-          { id: "tokens", header: "Tokens", cell: (s) => s.tokens },
-          { id: "cost", header: "Cost", cell: (s) => dollars(s.cost_microusd) },
+          { id: "tokens", header: "Tokens", cell: (s) => s.tokens ?? "unknown" },
+          { id: "cost", header: "Cost", cell: (s) => (s.cost_microusd === null ? "unknown" : dollars(s.cost_microusd)) },
         ]}
       />
       <Table

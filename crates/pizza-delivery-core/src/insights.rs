@@ -51,8 +51,9 @@ pub struct StageStat {
     pub total_ms: u64,
     pub avg_ms: u64,
     pub max_ms: u64,
-    pub tokens: u64,
-    pub cost_microusd: u64,
+    /// None when no run of this stage and agent reported it.
+    pub tokens: Option<u64>,
+    pub cost_microusd: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,11 +105,12 @@ struct StageAcc {
     runs: u32,
     total_ms: u64,
     max_ms: u64,
-    tokens: u64,
-    cost: u64,
+    tokens: Option<u64>,
+    cost: Option<u64>,
 }
 
 pub fn aggregate(events: &[Event]) -> Insights {
+    let events = &*crate::backfill::effective(events);
     let mut sorted: Vec<&Event> = events.iter().collect();
     sorted.sort_by_key(|e| e.seq);
 
@@ -137,6 +139,9 @@ pub fn aggregate(events: &[Event]) -> Insights {
     let mut leases: BTreeMap<String, (u32, BTreeSet<String>)> = BTreeMap::new();
     let mut recorded_by: HashMap<&str, &str> = HashMap::new();
     let mut counted_no_issue: BTreeSet<&str> = BTreeSet::new();
+    // job id -> the latest run that belongs to no stage (memorize, triage)
+    let mut unstaged: HashMap<&str, (&str, i64)> = HashMap::new();
+    let add = |total: Option<u64>, n: Option<u64>| n.map(|n| total.unwrap_or(0) + n).or(total);
 
     for e in &sorted {
         let job = e.job_id.as_str();
@@ -164,6 +169,21 @@ pub fn aggregate(events: &[Event]) -> Insights {
             }
         };
         match &e.payload {
+            EventPayload::AgentInvoked { template, .. } if e.stage_id.is_none() => {
+                unstaged.insert(job, (template, e.ts_ms));
+            }
+            EventPayload::AgentFinished { usage } if e.stage_id.is_none() => {
+                if let Some((template, started)) = unstaged.remove(job) {
+                    let agent = usage.agent.clone().unwrap_or_else(|| UNKNOWN.to_owned());
+                    let acc = stats.entry((template.to_owned(), agent)).or_default();
+                    let ms = (e.ts_ms - started).max(0) as u64;
+                    acc.runs += 1;
+                    acc.total_ms += ms;
+                    acc.max_ms = acc.max_ms.max(ms);
+                    acc.tokens = add(acc.tokens, usage.total_tokens());
+                    acc.cost = add(acc.cost, usage.cost_microusd);
+                }
+            }
             EventPayload::AgentInvoked { agent, .. } => {
                 if let Some(id) = &e.stage_id {
                     open.insert(id.clone(), (agent.clone(), e.ts_ms));
@@ -173,8 +193,8 @@ pub fn aggregate(events: &[Event]) -> Insights {
             EventPayload::AgentFinished { usage } => {
                 let agent = usage.agent.clone().unwrap_or(agent);
                 let acc = stats.entry((stage, agent)).or_default();
-                acc.tokens += usage.input_tokens.unwrap_or(0) + usage.output_tokens.unwrap_or(0);
-                acc.cost += usage.cost_microusd.unwrap_or(0);
+                acc.tokens = add(acc.tokens, usage.total_tokens());
+                acc.cost = add(acc.cost, usage.cost_microusd);
             }
             EventPayload::StageSucceeded {} => close(&mut stats),
             EventPayload::StageRetried { cause, .. } => {
@@ -463,8 +483,12 @@ pub fn render_insights(insights: &Insights, json: bool) -> String {
             s.runs,
             secs(s.avg_ms),
             secs(s.max_ms),
-            s.tokens,
-            format!("${:.4}", s.cost_microusd as f64 / 1_000_000.0)
+            s.tokens
+                .map_or_else(|| "unknown".to_owned(), |t| t.to_string()),
+            s.cost_microusd.map_or_else(
+                || "unknown".to_owned(),
+                |c| format!("${:.4}", c as f64 / 1_000_000.0)
+            )
         ));
     }
     out.push_str("\nLEASE EXPIRIES PER DAEMON RUN\n");
@@ -638,7 +662,7 @@ mod tests {
             (s.runs, s.total_ms, s.avg_ms, s.max_ms),
             (2, 4_000, 2_000, 3_000)
         );
-        assert_eq!((s.tokens, s.cost_microusd), (150, 2_000));
+        assert_eq!((s.tokens, s.cost_microusd), (Some(150), Some(2_000)));
     }
 
     #[test]
