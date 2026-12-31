@@ -206,6 +206,10 @@ pub struct InboxView {
 pub struct SubmittedView {
     pub id: String,
     pub short_id: String,
+    /// Set by a cancel that could not undo something already pushed or opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -220,6 +224,54 @@ pub struct RepliedView {
 #[ts(export)]
 pub struct DismissedView {
     pub entries: Vec<String>,
+}
+
+/// What a job has already put outside this machine, for its owner to hear when
+/// it is cancelled. `None` when nothing was pushed, opened or merged.
+pub fn cancel_report(events: &[Event]) -> Option<String> {
+    let prs = pull_requests(events);
+    let mut lines: Vec<String> = prs
+        .iter()
+        .map(|pr| {
+            if pr.state == PrState::Merged {
+                format!(
+                    "the pull request {} was already merged; cancelling does not undo that",
+                    pr.url
+                )
+            } else {
+                format!(
+                    "the pull request {} stays open; it was not merged or closed",
+                    pr.url
+                )
+            }
+        })
+        .collect();
+    for event in events {
+        if let EventPayload::SandboxAudit {
+            pushed_ref: Some(pushed),
+            ..
+        } = &event.payload
+        {
+            let line = format!("the branch {pushed} was already pushed and was not deleted");
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+    (!lines.is_empty()).then(|| format!("Cancelled, but {}.", lines.join("; ")))
+}
+
+/// The inbox note that carries a cancel report to the owner.
+pub fn cancel_note(report: String) -> EventPayload {
+    EventPayload::FeedbackRecorded {
+        kind: "risk".to_owned(),
+        severity: "medium".to_owned(),
+        text: report,
+        confidence: None,
+        alternatives: vec![],
+        impact: Some("close or keep what is named; nothing was deleted".to_owned()),
+        evidence: None,
+    }
 }
 
 pub fn jobs_view(jobs: &[JobView], state: Option<JobState>) -> JobsView {
@@ -595,6 +647,25 @@ mod tests {
             pushed_ref: branch.map(Into::into),
             pr_url: url.map(Into::into),
         }
+    }
+
+    #[test]
+    fn a_cancel_report_names_what_left_the_machine_and_where() {
+        assert_eq!(cancel_report(&[event(1, audit(None, None))]), None);
+        let pushed = cancel_report(&[event(1, audit(None, Some("origin/pizza/J")))]);
+        assert_eq!(
+            pushed.as_deref(),
+            Some(
+                "Cancelled, but the branch origin/pizza/J was already pushed and was not deleted."
+            )
+        );
+        let url = "https://x/pull/1";
+        let open = event(1, audit(Some(url), Some("origin/pizza/J")));
+        let report = cancel_report(std::slice::from_ref(&open)).unwrap_or_default();
+        assert!(report.contains("https://x/pull/1 stays open"), "{report}");
+        let merged = event(2, EventPayload::PrMerged { pr_url: url.into() });
+        let report = cancel_report(&[open, merged]).unwrap_or_default();
+        assert!(report.contains("was already merged"), "{report}");
     }
 
     #[test]

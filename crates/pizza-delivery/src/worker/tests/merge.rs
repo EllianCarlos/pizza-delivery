@@ -23,7 +23,7 @@ fn not_merged_reason(rig: &Rig) -> Result<String> {
     }
 }
 
-fn run_reviewed(rig: &Rig) -> Result<()> {
+pub(super) fn run_reviewed(rig: &Rig) -> Result<()> {
     plan_of(rig, &["implement", "review", "ship"])?;
     for _ in 0..3 {
         rig.worker().tick()?;
@@ -31,7 +31,7 @@ fn run_reviewed(rig: &Rig) -> Result<()> {
     Ok(())
 }
 
-fn reviewed_rig() -> Result<Rig> {
+pub(super) fn reviewed_rig() -> Result<Rig> {
     Rig::new(vec![good(), good_review()])
 }
 

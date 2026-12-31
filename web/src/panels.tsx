@@ -44,7 +44,9 @@ export function DetailPanel({
   api: Api;
   onChanged: () => void;
 }) {
-  const cancellable = detail.job.state === "queued" || detail.job.state === "running";
+  const cancellable = ["queued", "running", "waiting-for-quota"].includes(detail.job.state);
+  const [cancelled, setCancelled] = useState<{ job: string; notice?: string }>();
+  const notice = cancelled?.job === detail.job.id ? cancelled.notice : undefined;
   const [showTools, setShowTools] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const anyRunning = detail.stages.some((s) => s.state === "running");
@@ -69,7 +71,8 @@ export function DetailPanel({
           cancellable ? (
             <Button
               onClick={async () => {
-                await api.cancel(detail.job.short_id);
+                const { notice } = await api.cancel(detail.job.short_id);
+                setCancelled({ job: detail.job.id, notice });
                 onChanged();
               }}
             >
@@ -80,6 +83,7 @@ export function DetailPanel({
       >
         {detail.job.short_id} <StateBadge state={detail.job.state} />
       </Header>
+      {notice && <Alert type="warning">{notice}</Alert>}
       <Box>
         <b>Total time</b> {formatDuration(summary.wallMs)}
         {" | "}

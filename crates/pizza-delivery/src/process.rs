@@ -29,7 +29,10 @@ pub fn stop_leased_group(pid: u32, start: u64, grace: std::time::Duration) {
     terminate_group(pid);
     std::thread::spawn(move || {
         std::thread::sleep(grace);
-        if start_ticks(pid) == Some(start) {
+        // The leader may have exited and left members behind. Its id cannot
+        // be reused while the group lives, so only a different start time
+        // means the number now belongs to someone else.
+        if start_ticks(pid).map_or(true, |now| now == start) {
             kill_group(pid);
         }
     });
@@ -59,5 +62,45 @@ mod tests {
     #[test]
     fn this_process_has_a_start_time() {
         assert!(start_ticks(std::process::id()).is_some());
+    }
+
+    /// After a daemon restart nobody waits on the old agent: once it exits on
+    /// the polite signal, what it started must still be killed.
+    #[test]
+    fn stopping_a_group_kills_what_outlives_its_leader() -> std::io::Result<()> {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::process::CommandExt as _;
+
+        let mut leader = Command::new("sh")
+            .args(["-c", "trap '' TERM; sleep 30 & echo $!; trap - TERM; wait"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut child = String::new();
+        if let Some(out) = leader.stdout.take() {
+            BufReader::new(out).read_line(&mut child)?;
+        }
+        let child: u32 = child.trim().parse().unwrap_or_default();
+        let pid = leader.id();
+        let start = start_ticks(pid).unwrap_or_default();
+        let running = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|s| !s.rsplit_once(')').is_some_and(|(_, r)| r.starts_with(" Z")))
+        };
+        let reaper = std::thread::spawn(move || leader.wait());
+
+        stop_leased_group(pid, start, std::time::Duration::from_millis(200));
+
+        let _ = reaper.join();
+        for _ in 0..100 {
+            if !running(child) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        kill_group(pid);
+        Err(std::io::Error::other(format!(
+            "process {child} outlived its group's leader"
+        )))
     }
 }

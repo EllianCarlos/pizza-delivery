@@ -1,6 +1,7 @@
 use pizza_delivery_core::api::{ApiError, ErrorKind, JobView};
 use pizza_delivery_core::inbox::{fold_inbox, follow_up_prompt, EntryStatus, InboxEntry};
 use pizza_delivery_core::suppress;
+use pizza_delivery_core::view::{cancel_note, cancel_report};
 use pizza_delivery_core::{
     aggregate, check_range, filter_artifacts, filter_events, filter_inbox, fold_quota, fold_stages,
     ledger_events, quota_views, resolve, short_id, Actor, EventPayload, FollowUp, Job, JobId,
@@ -65,6 +66,40 @@ fn view(job: &Job, all: &[JobId]) -> JobView {
     }
 }
 
+/// Appends the cancel and says what had already left the machine. The inner
+/// error is the state of a job that finished before the cancel landed.
+fn record_cancel(
+    id: &JobId,
+    event: NewEvent,
+    store: &mut dyn Store,
+    env: &dyn Env,
+) -> Result<Result<Option<String>, JobState>, StoreError> {
+    store.append_event(event)?;
+    let finished_first = store
+        .list_jobs()?
+        .into_iter()
+        .find(|j| &j.id == id && j.state != JobState::Cancelled);
+    if let Some(job) = finished_first {
+        return Ok(Err(job.state));
+    }
+    let Some(report) = cancel_report(&store.read_timeline(id)?) else {
+        return Ok(Ok(None));
+    };
+    // A claimed job's worker leaves the note once it has stopped, when it
+    // knows everything that went out; nothing else would for an idle job.
+    if store.lease_of_job(id)?.is_none() {
+        store.append_event(NewEvent {
+            id: env.new_ulid(),
+            job_id: id.clone(),
+            stage_id: None,
+            ts_ms: env.now_ms(),
+            actor: Actor::Daemon,
+            payload: cancel_note(report.clone()),
+        })?;
+    }
+    Ok(Ok(Some(report)))
+}
+
 fn cancel(reference: &str, store: &mut dyn Store, env: &dyn Env) -> Response {
     let jobs = match store.list_jobs() {
         Ok(jobs) => jobs,
@@ -80,7 +115,7 @@ fn cancel(reference: &str, store: &mut dyn Store, env: &dyn Env) -> Response {
     };
     if matches!(
         job.state,
-        JobState::Completed | JobState::Failed | JobState::Cancelled
+        JobState::Completed | JobState::Failed | JobState::Cancelled | JobState::NeedsHuman
     ) {
         return error(
             ErrorKind::Usage,
@@ -96,12 +131,18 @@ fn cancel(reference: &str, store: &mut dyn Store, env: &dyn Env) -> Response {
         actor: Actor::Human,
         payload: EventPayload::JobCancelled {},
     };
-    match store.append_event(event) {
-        Ok(_) => Response::Cancelled {
-            short_id: short_id(&id, &all),
-            id,
-        },
-        Err(e) => internal(e),
+    let notice = match record_cancel(&id, event, store, env) {
+        Ok(Ok(notice)) => notice,
+        Ok(Err(state)) => {
+            let message = format!("job is already {}", state.as_str());
+            return error(ErrorKind::Usage, message, vec![]);
+        }
+        Err(e) => return internal(e),
+    };
+    Response::Cancelled {
+        short_id: short_id(&id, &all),
+        id,
+        notice,
     }
 }
 

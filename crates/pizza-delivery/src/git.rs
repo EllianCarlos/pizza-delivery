@@ -51,7 +51,13 @@ pub trait Git: Send + Sync {
     }
     /// Whether the pull request may be merged now: CI checks pass and the
     /// mergeable state is clean. Waits for pending checks.
-    fn merge_readiness(&self, _worktree: &Path, _pr_url: &str) -> Result<MergeReadiness> {
+    /// Waits for the PR's checks, giving up as soon as `cancelled` says so.
+    fn merge_readiness(
+        &self,
+        _worktree: &Path,
+        _pr_url: &str,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<MergeReadiness> {
         Err(anyhow!("merge_readiness is not supported"))
     }
     /// What failed in the pull request's CI, for a fix round.
@@ -60,6 +66,10 @@ pub trait Git: Send + Sync {
     }
     /// Marks the pull request ready for review and merges it with a merge
     /// commit.
+    /// Takes the PR out of draft.
+    fn ready_pr(&self, _worktree: &Path, _pr_url: &str) -> Result<()> {
+        Ok(())
+    }
     fn merge_pr(&self, _worktree: &Path, _pr_url: &str) -> Result<()> {
         Err(anyhow!("merge_pr is not supported"))
     }
@@ -79,6 +89,8 @@ const CI_LOG_CHARS: usize = 6000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeReadiness {
+    /// The wait was given up because the job was cancelled.
+    Cancelled,
     Ready,
     /// Mergeable, but the repository reported no CI checks at all.
     ReadyWithoutChecks,
@@ -166,6 +178,8 @@ fn classify_pr_view(json: &str) -> Result<PrPoll> {
     }
 }
 
+/// How often the CI wait looks for a cancel.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 const READINESS_POLL: std::time::Duration = std::time::Duration::from_secs(15);
 const READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1200);
 /// A PR with no checks at all is only treated as check-free once CI has had
@@ -400,9 +414,17 @@ impl Git for SystemGit {
             .ok_or_else(|| anyhow!("gh pr create printed no URL"))
     }
 
-    fn merge_readiness(&self, worktree: &Path, pr_url: &str) -> Result<MergeReadiness> {
+    fn merge_readiness(
+        &self,
+        worktree: &Path,
+        pr_url: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<MergeReadiness> {
         let started = std::time::Instant::now();
         loop {
+            if cancelled() {
+                return Ok(MergeReadiness::Cancelled);
+            }
             let json = gh(
                 worktree,
                 &[
@@ -428,7 +450,10 @@ impl Git for SystemGit {
                     READINESS_TIMEOUT.as_secs()
                 )));
             }
-            std::thread::sleep(READINESS_POLL);
+            let polled = std::time::Instant::now();
+            while polled.elapsed() < READINESS_POLL && !cancelled() {
+                std::thread::sleep(CANCEL_POLL);
+            }
         }
     }
 
@@ -501,8 +526,12 @@ impl Git for SystemGit {
         })
     }
 
-    fn merge_pr(&self, worktree: &Path, pr_url: &str) -> Result<()> {
+    fn ready_pr(&self, worktree: &Path, pr_url: &str) -> Result<()> {
         gh(worktree, &["pr", "ready", pr_url])?;
+        Ok(())
+    }
+
+    fn merge_pr(&self, worktree: &Path, pr_url: &str) -> Result<()> {
         gh(worktree, &["pr", "merge", pr_url, "--merge"])?;
         Ok(())
     }
@@ -651,8 +680,17 @@ impl<G: Git> Git for LockedGit<G> {
         self.inner.open_draft_pr(worktree, title, body, labels)
     }
 
-    fn merge_readiness(&self, worktree: &Path, pr_url: &str) -> Result<MergeReadiness> {
-        self.inner.merge_readiness(worktree, pr_url)
+    fn merge_readiness(
+        &self,
+        worktree: &Path,
+        pr_url: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<MergeReadiness> {
+        self.inner.merge_readiness(worktree, pr_url, cancelled)
+    }
+
+    fn ready_pr(&self, worktree: &Path, pr_url: &str) -> Result<()> {
+        self.inner.ready_pr(worktree, pr_url)
     }
 
     fn merge_pr(&self, worktree: &Path, pr_url: &str) -> Result<()> {

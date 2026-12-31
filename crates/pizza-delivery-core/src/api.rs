@@ -150,6 +150,9 @@ pub enum Response {
     Cancelled {
         id: JobId,
         short_id: String,
+        /// What had already left the machine, when anything had.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<String>,
     },
     EventItems {
         items: Vec<Event>,

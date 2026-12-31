@@ -31,7 +31,7 @@ use std::process::ExitCode as ProcessExitCode;
 use clap::{CommandFactory, Parser, Subcommand};
 use pizza_delivery_core::triage::{render_triage, Template, TriageOptions};
 use pizza_delivery_core::{
-    parse_when, render_artifacts, render_dismissed, render_events, render_inbox,
+    parse_when, render_artifacts, render_cancelled, render_dismissed, render_events, render_inbox,
     render_inbox_entry, render_jobs, render_quota, render_replied, render_submitted,
     render_timeline, ArtifactFilter, EventFilter, ExitCode, InboxFilter, OutputMode, Priority,
     Request, Response,
@@ -496,8 +496,15 @@ fn present(reply: Result<Response, ClientError>, mode: OutputMode) -> ProcessExi
                 ExitCode::NotFound
             })
         }
-        Ok(Response::Cancelled { id, short_id }) => {
-            print!("{}", render_submitted(&id, &short_id, mode));
+        Ok(Response::Cancelled {
+            id,
+            short_id,
+            notice,
+        }) => {
+            print!(
+                "{}",
+                render_cancelled(&id, &short_id, notice.as_deref(), mode)
+            );
             exit(ExitCode::Success)
         }
         Ok(r @ Response::EventItems { .. }) => {

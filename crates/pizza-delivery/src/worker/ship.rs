@@ -95,12 +95,17 @@ impl Worker<'_> {
     /// the reason it was left open. Never fails the job.
     fn merge_outcome(
         &self,
+        job: &JobId,
         events: &[Event],
         policy: &DiffPolicy,
         worktree: &Path,
         url: &str,
         readiness: Result<MergeReadiness>,
     ) -> std::result::Result<(), String> {
+        const CANCELLED: &str = "job cancelled";
+        if self.cancelled(job) {
+            return Err(CANCELLED.to_owned());
+        }
         if !self.config.auto_merge {
             return Err("auto-merge is disabled".to_owned());
         }
@@ -123,11 +128,18 @@ impl Worker<'_> {
             }
             Ok(MergeReadiness::ReadyWithoutChecks) => {}
             Ok(MergeReadiness::Blocked(reason)) => return Err(reason),
+            Ok(MergeReadiness::Cancelled) => return Err(CANCELLED.to_owned()),
             Err(e) => return Err(format!("could not check merge readiness: {e:#}")),
         }
-        self.git
-            .merge_pr(worktree, url)
-            .map_err(|e| format!("merge failed: {e:#}"))
+        let merge_failed = |e: anyhow::Error| format!("merge failed: {e:#}");
+        if self.cancelled(job) {
+            return Err(CANCELLED.to_owned());
+        }
+        self.git.ready_pr(worktree, url).map_err(merge_failed)?;
+        if self.cancelled(job) {
+            return Err(CANCELLED.to_owned());
+        }
+        self.git.merge_pr(worktree, url).map_err(merge_failed)
     }
 
     /// A red CI gets one automatic fix round, unless the same checks already
@@ -342,6 +354,9 @@ impl Worker<'_> {
                 },
             )
         };
+        if self.cancelled(job) {
+            return Ok(Ok(Delivery::Cancelled));
+        }
         let pushed = match self.git.push(&worktree, &remote, &branch) {
             Ok(pushed) => pushed,
             Err(e) => {
@@ -349,6 +364,10 @@ impl Worker<'_> {
                 return Ok(Err(format!("ship: push failed: {e:#}")));
             }
         };
+        if self.cancelled(job) {
+            audit(Some(pushed), None)?;
+            return Ok(Ok(Delivery::Cancelled));
+        }
         let body = render_pr_body(job.as_str(), &found.prompt, &self.handoffs(events), &policy);
         let relative = PathBuf::from("jobs").join(job.as_str()).join("pr-body.md");
         let path = self.config.data_dir.join(&relative);
@@ -365,17 +384,30 @@ impl Worker<'_> {
         ) {
             Ok(url) => {
                 audit(Some(pushed), Some(url.clone()))?;
+                if self.cancelled(job) {
+                    self.append(
+                        job,
+                        None,
+                        EventPayload::PrNotMerged {
+                            pr_url: Some(url),
+                            reason: "job cancelled".to_owned(),
+                        },
+                    )?;
+                    return Ok(Ok(Delivery::Cancelled));
+                }
                 // Always wait for every automatic check, whether or not the
                 // PR is eligible to merge: a red CI must not look like a
                 // finished job.
-                let readiness = self.git.merge_readiness(&worktree, &url);
+                let readiness = self
+                    .git
+                    .merge_readiness(&worktree, &url, &|| self.cancelled(job));
                 let failing = match &readiness {
                     Ok(MergeReadiness::Blocked(reason)) if reason.starts_with("checks failing") => {
                         Some(reason.clone())
                     }
                     _ => None,
                 };
-                let outcome = self.merge_outcome(events, &policy, &worktree, &url, readiness);
+                let outcome = self.merge_outcome(job, events, &policy, &worktree, &url, readiness);
                 self.append(
                     job,
                     None,
@@ -389,6 +421,10 @@ impl Worker<'_> {
                         },
                     },
                 )?;
+                // A merge that beat the cancel is recorded above as merged.
+                if self.cancelled(job) {
+                    return Ok(Ok(Delivery::Cancelled));
+                }
                 Ok(Ok(match failing {
                     Some(reason) => self.red_ci(job, &worktree, &url, &reason, events)?,
                     None => Delivery::Done,
@@ -409,6 +445,8 @@ pub(super) enum Delivery {
     NeedsHuman(String),
     /// The plan was amended with a fix round; deliver again afterwards.
     Retry,
+    /// The owner cancelled the job: shipping stopped where it was.
+    Cancelled,
 }
 
 /// Whether an implement or fix stage ran on a local (Ollama) model, whose

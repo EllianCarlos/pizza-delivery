@@ -1,14 +1,27 @@
 use super::*;
 
+/// How often a running stage looks for a cancel.
+const CANCEL_CHECK: Duration = Duration::from_millis(200);
+
 impl Worker<'_> {
     /// Renews the claim's lease until `stop`, and stops its agent if the lease
     /// is gone.
-    pub(super) fn beat(&self, claim: &Claim, stage_id: &str, stop: &AtomicBool) {
+    /// Renews the claim's lease, and stops its agent once the lease is gone
+    /// or the job is cancelled.
+    pub(super) fn beat(&self, claim: &Claim, job: &JobId, stage_id: &str, stop: &AtomicBool) {
         let interval = Duration::from_millis(self.config.heartbeat_ms);
         let mut waited = Duration::ZERO;
+        let mut unchecked = Duration::ZERO;
         while !stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(10));
             waited += Duration::from_millis(10);
+            unchecked += Duration::from_millis(10);
+            if unchecked >= CANCEL_CHECK {
+                unchecked = Duration::ZERO;
+                if self.cancelled(job) {
+                    let _ = claim.stop_agent();
+                }
+            }
             if waited >= interval {
                 waited = Duration::ZERO;
                 let expires = self.env.now_ms() + self.config.lease_ttl_ms;
@@ -275,6 +288,9 @@ impl Worker<'_> {
                 candidate.agent
             ))));
         };
+        if self.cancelled(&job.id) {
+            return Ok(Attempt::Settled(Verdict::Fail("cancelled".to_owned())));
+        }
         if !self.clear_handoff(&claimed.stage_id, &run.handoff_path)? {
             return Ok(Attempt::Settled(Verdict::Fail(
                 "the lease is gone".to_owned(),
@@ -381,8 +397,9 @@ impl Worker<'_> {
                     kill_group(pid);
                 }
             }
+            // Cancelled while it was being started.
             if self.cancelled(&job.id) {
-                terminate_group(pid);
+                kill_group(pid);
             }
         });
         let requested = std::fs::read_to_string(&egress_log).unwrap_or_default();
@@ -451,6 +468,10 @@ impl Worker<'_> {
         self.append(&job.id, stage, EventPayload::AgentFinished { usage })?;
         let until = self.record_quota(claimed, candidate, &classified)?;
         let overrun = self.record_budget(claimed, &candidate.agent, actual_tokens, wall_ms)?;
+        // Nothing the run produced is acted on for a cancelled job.
+        if self.cancelled(&job.id) {
+            return Ok(Attempt::Settled(Verdict::Fail("cancelled".to_owned())));
+        }
         // A budget overrun stops further spending, but never throws away a
         // stage that already finished: a successful output is still accepted,
         // and settling decides whether more stages may start.

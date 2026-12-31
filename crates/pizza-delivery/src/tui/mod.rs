@@ -208,7 +208,12 @@ fn call(config: &Config, request: Request) -> String {
         Ok(Response::Submitted { short_id, .. }) => format!("submitted {short_id}"),
         Ok(Response::Replied { short_id, .. }) => format!("follow-up job {short_id} created"),
         Ok(Response::Dismissed { entries }) => format!("dismissed {}", entries.len()),
-        Ok(Response::Cancelled { short_id, .. }) => format!("cancelled {short_id}"),
+        Ok(Response::Cancelled {
+            short_id, notice, ..
+        }) => match notice {
+            Some(notice) => format!("cancelled {short_id}. {notice}"),
+            None => format!("cancelled {short_id}"),
+        },
         Ok(Response::Error { error }) => format!("error: {}", error.message),
         Ok(_) => "unexpected reply from the daemon".to_owned(),
         Err(e) => format!("error: {e}"),

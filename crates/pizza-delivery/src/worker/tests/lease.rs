@@ -26,7 +26,7 @@ use pizza_delivery_core::ClaimRequest;
 
 use super::*;
 
-fn claim(rig: &Rig, holder: &str, tag: &str) -> Result<Option<Claimed>> {
+pub(super) fn claim(rig: &Rig, holder: &str, tag: &str) -> Result<Option<Claimed>> {
     let request = ClaimRequest {
         holder: holder.into(),
         now_ms: rig.env.now.load(Ordering::SeqCst),
@@ -546,7 +546,7 @@ fn a_release_with_an_old_token_leaves_the_new_lease_untouched() -> Result<()> {
 
 /// Runs `then` once, the first time the clock or an id is asked for after the
 /// ledger holds an event of kind `after`.
-struct Gap<'a> {
+pub(super) struct Gap<'a> {
     rig: &'a Rig,
     after: &'static str,
     then: &'a (dyn Fn(&Rig) + Sync),
@@ -554,7 +554,7 @@ struct Gap<'a> {
 }
 
 impl<'a> Gap<'a> {
-    fn new(rig: &'a Rig, after: &'static str, then: &'a (dyn Fn(&Rig) + Sync)) -> Self {
+    pub(super) fn new(rig: &'a Rig, after: &'static str, then: &'a (dyn Fn(&Rig) + Sync)) -> Self {
         let passed = AtomicBool::new(false);
         Gap {
             rig,

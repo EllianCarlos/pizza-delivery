@@ -51,8 +51,9 @@ pub use insights::{aggregate, ledger_events, proposals, render_insights, Insight
 pub use job::{apply, fold, Job, JobState};
 pub use quota::{fold_quota, quota_views, QuotaSnapshot, QuotaStatus, QuotaView};
 pub use render::{
-    render_artifacts, render_dismissed, render_events, render_inbox, render_inbox_entry,
-    render_jobs, render_quota, render_replied, render_submitted, render_timeline, OutputMode,
+    render_artifacts, render_cancelled, render_dismissed, render_events, render_inbox,
+    render_inbox_entry, render_jobs, render_quota, render_replied, render_submitted,
+    render_timeline, OutputMode,
 };
 pub use resilience::{
     base_timeout, classify_failure, is_cancelled, may_retry, render_interruption_note,

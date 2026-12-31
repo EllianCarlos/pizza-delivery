@@ -649,7 +649,10 @@ impl Model {
             Some(job)
                 if matches!(
                     job.state,
-                    JobState::Completed | JobState::Failed | JobState::Cancelled
+                    JobState::Completed
+                        | JobState::Failed
+                        | JobState::Cancelled
+                        | JobState::NeedsHuman
                 ) =>
             {
                 self.set_notice("job already finished");

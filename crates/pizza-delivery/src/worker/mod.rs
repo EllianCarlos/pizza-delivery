@@ -33,6 +33,7 @@ use pizza_delivery_core::suppress;
 use pizza_delivery_core::triage::{
     amend_plan, current_plan, Feedback, PlannedStage, DEFAULT_MAX_STAGES,
 };
+use pizza_delivery_core::view::{cancel_note, cancel_report};
 use pizza_delivery_core::{
     fix_rounds, fold_stages, is_cancelled, ledger_events, pipeline_done, render_interruption_note,
     retry_history, stage_timeout, worktree_removable, Caps, ClaimRequest, Claimed, Interruption,
@@ -44,7 +45,7 @@ use crate::agent::{Fleet, Invocation};
 use crate::git::{Git, MergeReadiness};
 use crate::handler::Env;
 use crate::lock::acquire;
-use crate::process::{kill_group, start_ticks, terminate_group};
+use crate::process::{kill_group, start_ticks};
 use pizza_delivery_core::mcp::McpEvent;
 
 pub struct WorkerConfig {
@@ -391,13 +392,10 @@ impl Worker<'_> {
                 .as_ref()
                 .is_some_and(|v| matches!(v.state, StageState::Succeeded | StageState::Failed))
             {
-                self.append(
-                    &lease.job_id,
-                    stage,
-                    EventPayload::LeaseReleased {
-                        holder: lease.holder.clone(),
-                    },
-                )?;
+                if is_cancelled(&events) {
+                    self.report_cancel(&lease.job_id)?;
+                }
+                self.release(&lease.job_id, stage, Some(&lease.holder))?;
                 continue;
             }
             if let Some(view) = view {
@@ -572,6 +570,18 @@ impl Worker<'_> {
             other => other,
         };
         let stage = Some(stage);
+        // A cancelled job ships, retries and remembers nothing, however the
+        // stage came out.
+        if is_cancelled(&events) {
+            self.append(
+                job,
+                stage,
+                EventPayload::StageFailed {
+                    reason: "cancelled".to_owned(),
+                },
+            )?;
+            return self.end_cancelled(job, stage, release);
+        }
         match verdict {
             Verdict::Succeeded => {
                 // A dropped result means the lease went before it was in: the
@@ -579,7 +589,12 @@ impl Worker<'_> {
                 let recorded = self.try_append(job, stage, EventPayload::StageSucceeded {})?;
                 let events = self.with_store(|s| s.read_timeline(job))?;
                 if recorded && pipeline_done(&events) {
-                    match self.deliver(job, &events)? {
+                    let delivery = self.deliver(job, &events)?;
+                    if self.cancelled(job) {
+                        return self.end_cancelled(job, stage, release);
+                    }
+                    match delivery {
+                        Ok(ship::Delivery::Cancelled) => {}
                         Ok(ship::Delivery::Done) => {
                             self.append(job, None, EventPayload::JobCompleted {})?;
                         }
@@ -606,17 +621,6 @@ impl Worker<'_> {
                 )?;
                 self.append(job, None, EventPayload::JobNeedsHuman { reason })?;
             }
-            Verdict::Retry(_, _) | Verdict::Fail(_) | Verdict::Park { .. }
-                if is_cancelled(&events) =>
-            {
-                self.append(
-                    job,
-                    stage,
-                    EventPayload::StageFailed {
-                        reason: "cancelled".to_owned(),
-                    },
-                )?;
-            }
             Verdict::Retry(cause, reason) => {
                 self.append(job, stage, EventPayload::StageRetried { reason, cause })?;
             }
@@ -634,15 +638,7 @@ impl Worker<'_> {
                 self.append(job, None, EventPayload::JobFailed { reason })?;
             }
         }
-        if let Some(holder) = release {
-            self.append(
-                job,
-                stage,
-                EventPayload::LeaseReleased {
-                    holder: holder.to_owned(),
-                },
-            )?;
-        }
+        self.release(job, stage, release)?;
         // The lease is released: what follows is no longer part of the claim.
         let after = Worker {
             claim: None,
@@ -651,6 +647,34 @@ impl Worker<'_> {
         after.shadow_if_due(job);
         after.memorize_if_due(job);
         Ok(())
+    }
+
+    fn release(&self, job: &JobId, stage: Option<&str>, holder: Option<&str>) -> Result<()> {
+        let Some(holder) = holder else {
+            return Ok(());
+        };
+        self.append(
+            job,
+            stage,
+            EventPayload::LeaseReleased {
+                holder: holder.to_owned(),
+            },
+        )
+    }
+
+    /// Releases a cancelled job and leaves its owner a note of what had
+    /// already left the machine.
+    fn end_cancelled(&self, job: &JobId, stage: Option<&str>, holder: Option<&str>) -> Result<()> {
+        self.report_cancel(job)?;
+        self.release(job, stage, holder)
+    }
+
+    fn report_cancel(&self, job: &JobId) -> Result<()> {
+        let events = self.with_store(|s| s.read_timeline(job))?;
+        let Some(report) = cancel_report(&events) else {
+            return Ok(());
+        };
+        self.append(job, None, cancel_note(report))
     }
 
     fn budget_cap(&self) -> pizza_delivery_core::budget::Cap {
@@ -666,7 +690,7 @@ impl Worker<'_> {
         // each outlast the TTL on their own.
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let beat = scope.spawn(|| self.beat(claim, &claimed.stage_id, &stop));
+            let beat = scope.spawn(|| self.beat(claim, &claimed.job.id, &claimed.stage_id, &stop));
             let settled = self.execute_and_settle(claim, claimed);
             stop.store(true, Ordering::SeqCst);
             let _ = beat.join();

@@ -49,6 +49,21 @@ pub fn render_submitted(id: &JobId, short_id: &str, mode: OutputMode) -> String 
     }
 }
 
+pub fn render_cancelled(
+    id: &JobId,
+    short_id: &str,
+    notice: Option<&str>,
+    mode: OutputMode,
+) -> String {
+    match (mode, notice) {
+        (_, None) => render_submitted(id, short_id, mode),
+        (OutputMode::Human, Some(notice)) => format!("{short_id}\n{notice}\n"),
+        (OutputMode::Json, Some(notice)) => {
+            line(&json!({"id": id, "short_id": short_id, "notice": notice}))
+        }
+    }
+}
+
 fn status_text(entry: &InboxEntry) -> String {
     match &entry.answered_by {
         Some(by) => format!(

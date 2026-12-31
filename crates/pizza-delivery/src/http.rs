@@ -547,9 +547,14 @@ fn route(api: &Api, req: &Req) -> Reply {
             match api.write(Request::Cancel {
                 job: (*reference).to_owned(),
             }) {
-                Response::Cancelled { id, short_id } => ok(&SubmittedView {
+                Response::Cancelled {
+                    id,
+                    short_id,
+                    notice,
+                } => ok(&SubmittedView {
                     id: id.as_str().to_owned(),
                     short_id,
+                    notice,
                 }),
                 Response::Error { error } => failed(error),
                 _ => bad(ErrorKind::Internal, "unexpected response"),
@@ -790,6 +795,7 @@ fn submit(api: &Api, req: &Req) -> Reply {
         Response::Submitted { id, short_id } => ok(&SubmittedView {
             id: id.as_str().to_owned(),
             short_id,
+            notice: None,
         }),
         Response::Error { error } => failed(error),
         _ => bad(ErrorKind::Internal, "unexpected response"),

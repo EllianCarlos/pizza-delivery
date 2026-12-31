@@ -34,6 +34,9 @@ impl Env for FakeEnv {
     }
 }
 
+/// Runs when the fake reaches the named operation.
+type Hook = (&'static str, Box<dyn Fn() + Send + Sync>);
+
 #[derive(Default)]
 struct FakeGit {
     dirty: AtomicBool,
@@ -51,8 +54,20 @@ struct FakeGit {
     merges: Mutex<Vec<String>>,
     no_checks: AtomicBool,
     pr_head: Mutex<Option<String>>,
+    hook: Mutex<Option<Hook>>,
     ci: Mutex<Option<crate::git::CiFailure>>,
     pr_worktrees: Mutex<Vec<String>>,
+}
+
+impl FakeGit {
+    fn reached(&self, operation: &str) -> Result<()> {
+        if let Some((at, then)) = acquire(&self.hook, "hook")?.as_ref() {
+            if *at == operation {
+                then();
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Git for FakeGit {
@@ -74,7 +89,13 @@ impl Git for FakeGit {
         acquire(&self.pr_worktrees, "pr_worktrees")?.push(branch.to_owned());
         Ok(std::fs::create_dir_all(worktree)?)
     }
-    fn merge_readiness(&self, _worktree: &Path, pr_url: &str) -> Result<MergeReadiness> {
+    fn merge_readiness(
+        &self,
+        _worktree: &Path,
+        pr_url: &str,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<MergeReadiness> {
+        self.reached("merge_readiness")?;
         acquire(&self.ready_checks, "ready_checks")?.push(pr_url.to_owned());
         if self.readiness_fails.load(Ordering::SeqCst) {
             return Err(anyhow!("gh unavailable"));
@@ -85,7 +106,11 @@ impl Git for FakeGit {
             None => MergeReadiness::Ready,
         })
     }
+    fn ready_pr(&self, _worktree: &Path, _pr_url: &str) -> Result<()> {
+        self.reached("ready_pr")
+    }
     fn merge_pr(&self, _worktree: &Path, pr_url: &str) -> Result<()> {
+        self.reached("merge_pr")?;
         if self.merge_fails.load(Ordering::SeqCst) {
             return Err(anyhow!("merge rejected"));
         }
@@ -93,9 +118,11 @@ impl Git for FakeGit {
         Ok(())
     }
     fn changed_files(&self, _repo: &Path, _worktree: &Path) -> Result<Vec<String>> {
+        self.reached("changed_files")?;
         Ok(acquire(&self.files, "files")?.clone())
     }
     fn push(&self, _worktree: &Path, remote: &str, branch: &str) -> Result<String> {
+        self.reached("push")?;
         if self.push_fails.load(Ordering::SeqCst) {
             return Err(anyhow!("remote rejected"));
         }
@@ -109,6 +136,7 @@ impl Git for FakeGit {
         body: &str,
         labels: &[&str],
     ) -> Result<String> {
+        self.reached("open_draft_pr")?;
         acquire(&self.prs, "prs")?.push((
             title.to_owned(),
             body.to_owned(),
@@ -428,6 +456,7 @@ fn plan_of(rig: &Rig, names: &[&str]) -> Result<()> {
     )
 }
 
+mod cancel;
 mod decider;
 mod lease;
 mod memorize;
