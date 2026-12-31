@@ -86,6 +86,28 @@ pub struct Worker<'a> {
     pub fleet: &'a Fleet,
     pub routing: &'a RoutingConfig,
     pub config: &'a WorkerConfig,
+    /// The claim this worker is running. `None` for the reaper and janitor,
+    /// whose writes are not fenced.
+    pub claim: Option<&'a Claim>,
+}
+
+pub struct Claim {
+    /// The lease holder, unique to this claim: two attempts under one daemon
+    /// must not pass for each other.
+    token: String,
+    /// The agent process now running for this claim, with its start time.
+    agent: Mutex<Option<(u32, u64)>>,
+}
+
+impl Claim {
+    fn stop_agent(&self) -> Result<()> {
+        if let Some((pid, start)) = *acquire(&self.agent, "claim")? {
+            if start_ticks(pid) == Some(start) {
+                kill_group(pid);
+            }
+        }
+        Ok(())
+    }
 }
 
 const DEFAULT_TIER: &str = "standard";
@@ -198,19 +220,33 @@ impl Worker<'_> {
     }
 
     fn append(&self, job: &JobId, stage: Option<&str>, payload: EventPayload) -> Result<()> {
-        let event = NewEvent {
+        self.try_append(job, stage, payload)?;
+        Ok(())
+    }
+
+    /// [`Self::append`], telling whether the event was recorded.
+    fn try_append(&self, job: &JobId, stage: Option<&str>, payload: EventPayload) -> Result<bool> {
+        self.write(NewEvent {
             id: self.env.new_ulid(),
             job_id: job.clone(),
             stage_id: stage.map(str::to_owned),
             ts_ms: self.env.now_ms(),
             actor: Actor::Daemon,
             payload,
-        };
-        match self.with_store(|s| s.append_event(event)) {
-            Ok(_) => Ok(()),
-            // A stale run writing to a finished job: drop it quietly.
+        })
+    }
+
+    /// `false`: the write was a stale run's and was dropped.
+    fn write(&self, event: NewEvent) -> Result<bool> {
+        let written = self.with_store(|s| match self.claim {
+            Some(claim) => s.append_claimed(&claim.token, event),
+            None => s.append_event(event),
+        });
+        match written {
+            Ok(_) => Ok(true),
+            // A stale run: drop its write quietly.
             Err(e) if matches!(e.downcast_ref::<StoreError>(), Some(StoreError::Fenced(_))) => {
-                Ok(())
+                Ok(false)
             }
             Err(e) => Err(e),
         }
@@ -257,6 +293,16 @@ impl Worker<'_> {
         }))
     }
 
+    /// Whether this worker's claim still has its lease.
+    fn holds_claim(&self, job: &JobId) -> Result<bool> {
+        let Some(claim) = self.claim else {
+            return Ok(true);
+        };
+        Ok(self
+            .with_store(|s| s.lease_of_job(job))?
+            .is_some_and(|lease| lease.holder == claim.token))
+    }
+
     fn find_job(&self, id: &JobId) -> Result<Option<Job>> {
         Ok(self
             .with_store(|s| s.list_jobs())?
@@ -285,8 +331,12 @@ impl Worker<'_> {
     }
 
     pub fn run_once(&self) -> Result<bool> {
+        let claim = Claim {
+            token: format!("{}/{}", self.config.holder, self.env.new_ulid()),
+            agent: Mutex::new(None),
+        };
         let request = ClaimRequest {
-            holder: self.config.holder.clone(),
+            holder: claim.token.clone(),
             now_ms: self.env.now_ms(),
             ttl_ms: self.config.lease_ttl_ms,
             stage_id: self.env.new_ulid(),
@@ -296,27 +346,40 @@ impl Worker<'_> {
             caps: self.config.caps,
         };
         match self.with_store(|s| s.claim_stage(request))? {
-            Some(claimed) => self.run_claimed(&claimed).map(|()| true),
+            Some(claimed) => {
+                let running = Worker {
+                    claim: Some(&claim),
+                    ..*self
+                };
+                running.run_claimed(&claim, &claimed).map(|()| true)
+            }
             None => Ok(false),
         }
     }
 
     pub fn reap(&self) -> Result<()> {
         let now = self.env.now_ms();
-        for lease in self.with_store(|s| s.expired_leases(now))? {
+        for listed in self.with_store(|s| s.expired_leases(now))? {
+            let expiry = NewEvent {
+                id: self.env.new_ulid(),
+                job_id: listed.job_id.clone(),
+                stage_id: Some(listed.stage_id.clone()),
+                ts_ms: self.env.now_ms(),
+                actor: Actor::Daemon,
+                payload: EventPayload::LeaseExpired {
+                    holder: listed.holder,
+                },
+            };
+            // Renewed or gone since it was listed: leave it alone.
+            let Some((_, lease)) = self.with_store(|s| s.expire_lease(expiry))? else {
+                continue;
+            };
             if let (Some(pid), Some(start)) = (lease.pid, lease.pid_start) {
                 if start_ticks(pid) == Some(start) {
                     kill_group(pid);
                 }
             }
             let stage = Some(lease.stage_id.as_str());
-            self.append(
-                &lease.job_id,
-                stage,
-                EventPayload::LeaseExpired {
-                    holder: lease.holder.clone(),
-                },
-            )?;
             let events = self.with_store(|s| s.read_timeline(&lease.job_id))?;
             let view = fold_stages(&events)
                 .iter()
@@ -338,7 +401,8 @@ impl Worker<'_> {
                 continue;
             }
             if let Some(view) = view {
-                self.interrupt(
+                // The lease is already gone, so nothing may stop the requeue.
+                if let Err(e) = self.interrupt(
                     &Target {
                         job: &lease.job_id,
                         stage_id: &view.id,
@@ -348,7 +412,12 @@ impl Worker<'_> {
                     },
                     RetryCause::Crash,
                     "the daemon or the agent died and the lease expired",
-                )?;
+                ) {
+                    eprintln!(
+                        "recovery: interruption note for job {}: {e:#}",
+                        lease.job_id
+                    );
+                }
             }
             self.settle(
                 &lease.job_id,
@@ -505,9 +574,11 @@ impl Worker<'_> {
         let stage = Some(stage);
         match verdict {
             Verdict::Succeeded => {
-                self.append(job, stage, EventPayload::StageSucceeded {})?;
+                // A dropped result means the lease went before it was in: the
+                // stage runs again under another claim, which also ships it.
+                let recorded = self.try_append(job, stage, EventPayload::StageSucceeded {})?;
                 let events = self.with_store(|s| s.read_timeline(job))?;
-                if pipeline_done(&events) {
+                if recorded && pipeline_done(&events) {
                     match self.deliver(job, &events)? {
                         Ok(ship::Delivery::Done) => {
                             self.append(job, None, EventPayload::JobCompleted {})?;
@@ -572,8 +643,13 @@ impl Worker<'_> {
                 },
             )?;
         }
-        self.shadow_if_due(job);
-        self.memorize_if_due(job);
+        // The lease is released: what follows is no longer part of the claim.
+        let after = Worker {
+            claim: None,
+            ..*self
+        };
+        after.shadow_if_due(job);
+        after.memorize_if_due(job);
         Ok(())
     }
 
@@ -584,24 +660,25 @@ impl Worker<'_> {
         }
     }
 
-    fn run_claimed(&self, claimed: &Claimed) -> Result<()> {
+    fn run_claimed(&self, claim: &Claim, claimed: &Claimed) -> Result<()> {
         // The lease is renewed for the whole stage, not only while the agent
         // runs: worktree setup, handoff checks, recording and shipping can
         // each outlast the TTL on their own.
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let beat = scope.spawn(|| self.beat(&claimed.stage_id, &stop));
-            let settled = self.execute_and_settle(claimed);
+            let beat = scope.spawn(|| self.beat(claim, &claimed.stage_id, &stop));
+            let settled = self.execute_and_settle(claim, claimed);
             stop.store(true, Ordering::SeqCst);
             let _ = beat.join();
             settled
         })
     }
 
-    fn execute_and_settle(&self, claimed: &Claimed) -> Result<()> {
+    fn execute_and_settle(&self, claim: &Claim, claimed: &Claimed) -> Result<()> {
         let verdict = self.execute(claimed)?;
         if let Verdict::Retry(cause, reason) = &verdict {
-            if cause.interrupts_work() {
+            // The worktree now belongs to whoever holds the job.
+            if cause.interrupts_work() && self.holds_claim(&claimed.job.id)? {
                 self.interrupt(&Target::of(claimed), *cause, reason)?;
             }
         }
@@ -609,7 +686,7 @@ impl Worker<'_> {
             &claimed.job.id,
             &claimed.stage_id,
             verdict,
-            Some(&self.config.holder),
+            Some(&claim.token),
         )
     }
 }

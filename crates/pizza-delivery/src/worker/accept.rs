@@ -41,7 +41,7 @@ impl Worker<'_> {
                     evidence: f.evidence,
                 },
             };
-            self.with_store(|s| s.append_event(event))?;
+            self.write(event)?;
         }
         Ok(())
     }
