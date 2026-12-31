@@ -2,7 +2,7 @@
 
 Status: accepted
 
-The system is written in Rust in a functional style: a pure, publishable core crate (`pizza-delivery-core`) holds state transitions of the form `(state, event) -> (state, effects)`, and a binary crate (`pizza-delivery`) holds the daemon, CLI and TUI. Side effects (SQLite, subprocesses, git, transport) sit behind traits at the edges. `unwrap`, `expect` and `panic` are denied through workspace clippy lints. The web UI is TypeScript on Bun with React and Cloudscape, living in `web/`.
+The system is written in Rust in a functional style: a pure, publishable core crate (`pizza-delivery-core`) holds state transitions as pure functions that fold events into state (some effect decisions still live in the binary; moving them to the core is planned), and a binary crate (`pizza-delivery`) holds the daemon, CLI and TUI. Side effects (SQLite, subprocesses, git, transport) sit behind traits at the edges. `unwrap`, `expect` and `panic` are denied through workspace clippy lints. The web UI is TypeScript on Bun with React and Cloudscape, living in `web/`.
 
 ## Why
 

@@ -62,10 +62,53 @@ pub struct ExpiredLease {
 pub enum StoreError {
     #[error("store failure: {0}")]
     Backend(String),
-    /// A stage event arrived after the job already failed, completed or
-    /// needed a human: a stale run that outlived its lease. Not recorded.
+    /// A write from a stale run: its claim no longer holds a lease (see
+    /// [`finishes_own_claim`]), or a stage event arrived after the job had
+    /// already finished. Not recorded.
     #[error("event dropped: {0}")]
     Fenced(String),
+}
+
+/// Whether the claim of `holder`, its lease gone, may still write `payload`
+/// into a job with these events. It may finish what it started: the job-level
+/// writes that follow its own stage's result, if it wrote that result while it
+/// held the lease and the job has not been claimed since. Stage results and
+/// lease events always need the lease.
+pub fn finishes_own_claim(events: &[Event], holder: &str, payload: &EventPayload) -> bool {
+    use EventPayload as P;
+    if matches!(
+        payload,
+        P::StageClaimed { .. }
+            | P::StageSucceeded {}
+            | P::StageFailed { .. }
+            | P::StageRetried { .. }
+            | P::JobParked { .. }
+            | P::LeaseExpired { .. }
+            | P::LeaseReleased { .. }
+    ) {
+        return false;
+    }
+    let claim = |e: &Event| matches!(&e.payload, P::StageClaimed { holder: h, .. } if h == holder);
+    let Some(at) = events.iter().position(claim) else {
+        return false;
+    };
+    let (stage, later) = (&events[at].stage_id, &events[at + 1..]);
+    if later
+        .iter()
+        .any(|e| matches!(e.payload, P::StageClaimed { .. }))
+    {
+        return false;
+    }
+    later
+        .iter()
+        // Whatever follows the end of the lease was not written under it.
+        .take_while(|e| {
+            !matches!(&e.payload, P::LeaseExpired { holder: h } | P::LeaseReleased { holder: h } if h == holder)
+        })
+        .any(|e| {
+            e.stage_id == *stage
+                && matches!(e.payload, P::StageSucceeded {} | P::StageFailed { .. })
+        })
 }
 
 pub trait Store: Send {
@@ -77,16 +120,35 @@ pub trait Store: Send {
     fn events_since(&self, after: u64, limit: usize) -> Result<Vec<(u64, Event)>, StoreError>;
     fn quota_events(&self) -> Result<Vec<Event>, StoreError>;
     fn append_event(&mut self, event: NewEvent) -> Result<Event, StoreError>;
+    /// Appends for a running claim: only while `holder`, the claim's token,
+    /// still holds its lease, or when [`finishes_own_claim`] allows it,
+    /// checked in the transaction of the write.
+    fn append_claimed(&mut self, holder: &str, event: NewEvent) -> Result<Event, StoreError>;
     fn claim_stage(&mut self, request: ClaimRequest) -> Result<Option<Claimed>, StoreError>;
     /// Extends the lease on a stage, only while `holder` still holds it.
+    /// `false` means the lease is gone.
     fn heartbeat(
         &mut self,
         stage_id: &str,
         holder: &str,
         expires_ms: i64,
-    ) -> Result<(), StoreError>;
-    fn set_lease_process(&mut self, stage_id: &str, pid: u32, start: u64)
-        -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
+    /// Records the agent process of a lease, only while `holder` still holds
+    /// it. `false` means the lease is gone.
+    fn set_lease_process(
+        &mut self,
+        stage_id: &str,
+        holder: &str,
+        pid: u32,
+        start: u64,
+    ) -> Result<bool, StoreError>;
     fn expired_leases(&self, now_ms: i64) -> Result<Vec<ExpiredLease>, StoreError>;
+    /// Appends `event`, a `lease-expired`, only if the lease it names is still
+    /// held by that holder and still expired at the event's time, checked in
+    /// the transaction of the write. Returns the event and the lease it ended.
+    fn expire_lease(
+        &mut self,
+        event: NewEvent,
+    ) -> Result<Option<(Event, ExpiredLease)>, StoreError>;
     fn lease_of_job(&self, job: &JobId) -> Result<Option<ExpiredLease>, StoreError>;
 }
