@@ -157,7 +157,7 @@ fn shipping_reports_both_sides_of_a_rename() -> TestResult {
         .events
         .iter()
         .find(|row| row.kind == "sandbox-audit" && row.payload["pr_url"].is_string())
-        .expect("shipping audit");
+        .ok_or("missing shipping audit")?;
     assert_eq!(
         audit.payload["diff_policy_result"],
         json!("sensitive: .github/workflows/café.yml, .github/workflows/ci.yml")
@@ -190,7 +190,7 @@ fn shipping_lists_build_package_and_agent_instruction_files() -> TestResult {
         .events
         .iter()
         .find(|row| row.kind == "sandbox-audit" && row.payload["pr_url"].is_string())
-        .expect("shipping audit");
+        .ok_or("missing shipping audit")?;
     assert_eq!(
         audit.payload["diff_policy_result"],
         json!("sensitive: .github/workflows/ci.yml, AGENTS.md, build.rs, web/package.json")
