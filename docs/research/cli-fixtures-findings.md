@@ -77,6 +77,7 @@ Only the credential failure could be captured (`hermes/normal.*`). Hermes defaul
 - stderr: `No usable credentials found for provider 'gemini'. Set GOOGLE_API_KEY, GEMINI_API_KEY.` followed by `session_id: <id>`.
 - Exit code 1. The result line carries `exit_code` and a short `error`, so a classifier can distinguish a configuration error from other failures, but the human text is on stderr.
 - Hermes lists `to-spec` and `implement-spec` as enabled local skills (`hermes skills list`) and offers `-s/--skills` to preload skills, but expansion could not be tested without a working model.
+- `hermes/success-constructed.*` is **constructed, not recorded**: written from the init and result lines above with exit code 0 and no `error`, so the contract test has a success to check. Replace it with a recording when one exists.
 - Unknown: normal event stream (assistant, tool, usage events), quota-exhausted shape, skill expansion behaviour, how a `-s` preload of a missing skill fails.
 
 ## agy
@@ -85,7 +86,8 @@ Invocation: `agy -p "<prompt>" --output-format json`. Supports `--disable-slash-
 
 Only the credential failure could be captured (`agy/normal.*`): exit code 1, empty stdout, stderr `modelProvider is set to "gemini" in settings.json, but the GEMINI_API_KEY environment variable is not set. ...`. In this environment the key is not set, and credential files were deliberately not inspected.
 
-- Unknown: normal JSON output shape, `stream-json` shape, quota-exhausted shape and exit code, skill expansion behaviour for `to-spec` and `implement-spec`.
+- `agy/success.*` was added later from a real successful daemon run, with the conversation id and response text replaced: one JSON object with `conversation_id`, `status` (`SUCCESS`), `response`, `duration_seconds`, `num_turns` and `usage`, exit code 0.
+- Unknown: `stream-json` shape, quota-exhausted shape and exit code, skill expansion behaviour for `to-spec` and `implement-spec`.
 - Note: output on failure is stderr text only, so an agy classifier must match text, not JSON.
 
 ## Consequences for adapters and classifiers
