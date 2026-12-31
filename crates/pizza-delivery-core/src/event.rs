@@ -116,11 +116,15 @@ pub enum EventPayload {
     },
     PrMerged {
         pr_url: String,
+        #[serde(default)]
+        sensitive_paths: Vec<String>,
     },
     PrNotMerged {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pr_url: Option<String>,
         reason: String,
+        #[serde(default)]
+        sensitive_paths: Vec<String>,
     },
     EgressBlocked {
         host: String,

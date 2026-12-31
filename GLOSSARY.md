@@ -10,13 +10,13 @@
 
 **Feedback entry**: something the agent surfaces for the human: an assumption it made, a question it could not answer, or a risk it noticed.
 
-**Confidence gate**: the pure rule that decides whether an assumption, open question or risk from a handoff reaches the inbox. Items below the inbox threshold (default 50) with high or irreversible impact go to the inbox; items at or above the auto threshold (default 80) are auto-resolved; the rest stay in the handoff. Missing or malformed confidence or impact metadata goes to the inbox. Budget-cap, unresolved-repo and diff-policy stops bypass the gate.
+**Confidence gate**: the pure rule that decides whether an assumption, open question or risk from a handoff reaches the inbox. Items below the inbox threshold (default 50) with high or irreversible impact go to the inbox; items at or above the auto threshold (default 80) are auto-resolved; the rest stay in the handoff. Missing or malformed confidence or impact metadata goes to the inbox. Budget-cap, unresolved-repo and sensitive diff feedback bypass the gate.
 
 **Suppressed feedback**: a handoff item the confidence gate kept out of the inbox. It is recorded as a `feedback-suppressed` ledger event so nothing is dropped silently.
 
 **Follow-up job**: a job created by the human replying to one or more feedback entries of an earlier job.
 
-**Auto-merge**: the ship-time step that marks a job's PR ready and merges it with a merge commit once review passed (no blocking findings), the diff policy is clean, CI is green, the mergeable state is clean and any parent job's PR is already merged. When it does not merge, a `pr-not-merged` ledger event records the reason.
+**Auto-merge**: the ship-time step that marks a job's PR ready and merges it with a merge commit once review passed (no blocking findings), the change leaves all owner-configured protected paths untouched, CI is green, the mergeable state is clean and any parent job's PR is already merged. The ledger records sensitive paths with the decision and includes the reason a PR stays open.
 
 **Ledger**: the append-only log of everything that happened to every job.
 

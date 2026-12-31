@@ -891,7 +891,10 @@ mod tests {
                     "01JAAAAAAAAAAAAAAAAAAAAAAA",
                     2,
                     0,
-                    EventPayload::PrMerged { pr_url: url.into() },
+                    EventPayload::PrMerged {
+                        pr_url: url.into(),
+                        sensitive_paths: vec![],
+                    },
                 ),
             ),
         ]);

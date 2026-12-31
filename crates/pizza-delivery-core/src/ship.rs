@@ -124,7 +124,7 @@ impl DiffPolicy {
             kind: "risk".to_owned(),
             severity: "high".to_owned(),
             text: format!(
-                "The change touches infrastructure files: {}",
+                "The change touches sensitive paths: {}",
                 self.sensitive.join(", ")
             ),
             confidence: None,
@@ -159,7 +159,7 @@ pub fn render_pr_body(
 ) -> String {
     let mut out = format!("Job `{job}`\n\n> {}\n", prompt.trim().replace('\n', "\n> "));
     if policy.is_sensitive() {
-        out.push_str("\n## Infrastructure changes\n");
+        out.push_str("\n## Sensitive changes\n");
         for f in &policy.sensitive {
             out.push_str(&format!("- `{f}`\n"));
         }
@@ -263,7 +263,7 @@ mod tests {
         assert!(body.contains("wrote it"));
         assert!(body.contains("uses sqlite"));
         assert!(!body.contains("review"));
-        assert!(!body.contains("Infrastructure changes"));
+        assert!(!body.contains("Sensitive changes"));
     }
 
     #[test]
@@ -274,7 +274,7 @@ mod tests {
             &[],
             &DiffPolicy::evaluate(&files(&[".github/workflows/ci.yml"])),
         );
-        assert!(body.contains("Infrastructure changes"));
+        assert!(body.contains("Sensitive changes"));
         assert!(body.contains(".github/workflows/ci.yml"));
     }
 

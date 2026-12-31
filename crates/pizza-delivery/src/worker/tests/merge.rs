@@ -50,7 +50,8 @@ fn a_reviewed_clean_job_has_its_pr_merged_and_the_ledger_says_so() -> Result<()>
     assert_eq!(
         merge_events(&rig)?,
         vec![EventPayload::PrMerged {
-            pr_url: PR_URL.to_owned()
+            pr_url: PR_URL.to_owned(),
+            sensitive_paths: vec![],
         }]
     );
     Ok(())
@@ -463,6 +464,7 @@ fn a_follow_up_merges_once_its_parents_pr_is_merged() -> Result<()> {
         parent_audit(Some("https://github.com/o/r/pull/3")),
         EventPayload::PrMerged {
             pr_url: "https://github.com/o/r/pull/3".into(),
+            sensitive_paths: vec![],
         },
     ])?;
 

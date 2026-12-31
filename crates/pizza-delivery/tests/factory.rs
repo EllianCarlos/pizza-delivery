@@ -218,6 +218,10 @@ fn an_unprotected_workflow_change_can_merge() -> TestResult {
         run.remote_git(&["show", "main:.github/workflows/ci.yml"])?,
         "name: ci"
     );
+    assert_eq!(
+        run.event("pr-merged")?.payload["sensitive_paths"],
+        json!([".github/workflows/ci.yml"])
+    );
     Ok(())
 }
 
@@ -241,6 +245,10 @@ fn a_change_under_an_owner_protected_path_is_left_open() -> TestResult {
     assert_eq!(
         run.remote_git(&["show", "main:policy/merge.txt"])?,
         "Protected policy"
+    );
+    assert_eq!(
+        run.event("pr-not-merged")?.payload["sensitive_paths"],
+        json!(["policy/merge.txt"])
     );
     Ok(())
 }

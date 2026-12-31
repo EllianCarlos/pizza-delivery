@@ -141,7 +141,7 @@ pub fn pull_requests(events: &[Event]) -> Vec<PullRequestView> {
                 }
                 last = Some(at);
             }
-            EventPayload::PrMerged { pr_url } => {
+            EventPayload::PrMerged { pr_url, .. } => {
                 let at = slot(&mut prs, pr_url);
                 prs[at].state = PrState::Merged;
                 prs[at].reason = None;
@@ -150,6 +150,7 @@ pub fn pull_requests(events: &[Event]) -> Vec<PullRequestView> {
             EventPayload::PrNotMerged {
                 pr_url: Some(url),
                 reason,
+                ..
             } => {
                 let at = slot(&mut prs, url);
                 prs[at].state = PrState::NotMerged;
@@ -604,6 +605,7 @@ mod tests {
             EventPayload::PrNotMerged {
                 pr_url: Some("https://x/pull/1".into()),
                 reason: "checks failing: build".into(),
+                sensitive_paths: vec![],
             },
             EventPayload::ArtifactRecorded {
                 kind: "ci-failure".into(),
@@ -613,11 +615,13 @@ mod tests {
             audit(Some("https://x/pull/1"), Some("pd/j1")),
             EventPayload::PrMerged {
                 pr_url: "https://x/pull/1".into(),
+                sensitive_paths: vec![],
             },
             audit(Some("https://x/pull/2"), Some("pd/j1-b")),
             EventPayload::PrNotMerged {
                 pr_url: Some("https://x/pull/2".into()),
                 reason: "policy forbids merging".into(),
+                sensitive_paths: vec![],
             },
             audit(None, Some("pd/none")),
         ];

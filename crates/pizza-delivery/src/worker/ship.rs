@@ -390,10 +390,12 @@ impl Worker<'_> {
                     match outcome {
                         Ok(()) => EventPayload::PrMerged {
                             pr_url: url.clone(),
+                            sensitive_paths: policy.sensitive,
                         },
                         Err(reason) => EventPayload::PrNotMerged {
                             pr_url: Some(url.clone()),
                             reason,
+                            sensitive_paths: policy.sensitive,
                         },
                     },
                 )?;

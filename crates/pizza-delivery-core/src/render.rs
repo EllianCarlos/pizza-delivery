@@ -437,6 +437,7 @@ mod tests {
         let not_merged = || EventPayload::PrNotMerged {
             pr_url: Some("https://x/pull/1".into()),
             reason: "checks failing: build".into(),
+            sensitive_paths: vec![],
         };
         let events = [ev(1, not_merged()), ev(2, not_merged())];
         let human = render_timeline(&view("AB", "p"), &[], &events, OutputMode::Human);

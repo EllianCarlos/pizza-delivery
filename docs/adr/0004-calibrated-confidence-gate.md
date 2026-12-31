@@ -7,7 +7,7 @@ Agents annotate each assumption, open question and risk with `[confidence; alter
 ## Consequences
 
 - Missing or malformed metadata fails safe to the inbox, so a careless agent is noisy rather than silent.
-- Hard stops (budget cap, unresolved repo, diff policy) never pass through the gate.
+- Budget-cap, unresolved-repository and sensitive diff feedback bypass the gate.
 - The gate trusts self-reported confidence; the `feedback-suppressed` trail is how miscalibration is audited.
 - Feedback stays ledger-only; new fields are serde-defaulted so old rows still load.
 - Ingestion is best effort and never fails a stage.

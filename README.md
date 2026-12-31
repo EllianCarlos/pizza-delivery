@@ -4,14 +4,18 @@ Autonomous prompt queue: `pizza-delivery "<prompt>"` enqueues a job that local A
 
 ## Auto-merge
 
-After the review stage passes, the daemon marks the job's PR ready and merges it with `gh pr merge --merge` (a merge commit, never a rebase-merge). It merges only when all of these hold; otherwise the PR stays open and a `pr-not-merged` ledger event records the reason (shown in the job detail's event list):
+After the review stage passes, the daemon marks the job's PR ready and runs `gh pr merge --merge` to create a merge commit. If any of these conditions fail, the PR stays open and a `pr-not-merged` ledger event records the reason in the job detail's event list.
 
 - the plan had a review stage and its final verdict (`review.json`) approves it, would merge it, says yes to whether it does what was asked and good to code quality, and has no blocking finding and no unmet acceptance criterion;
-- the diff does not trip the diff policy (CI workflows, git hooks, `.envrc`, devenv or flake files, install scripts); those PRs are not auto-merged, and the ones the daemon opens stay labelled drafts;
+- the diff leaves every owner-configured protected path untouched;
 - CI checks pass and the PR's mergeable state is clean (pending checks are awaited for up to 20 minutes);
 - for a follow-up job, the parent job's PR is already merged (stacked PRs merge dependencies first).
 
-Set `PIZZA_DELIVERY_AUTO_MERGE=off` (also `0`, `false`, `no`) to disable it; it defaults to on. A merged PR is recorded as a `pr-merged` event.
+Configure `protected_paths` under the repository's entry in `repos` in `<data-dir>/trust.json`, keyed by the repository's absolute path. Entries are repository-relative file or directory paths. Directory entries match their descendants.
+
+The daemon checks both sides of renames. It labels PRs that touch sensitive files, such as CI workflows, build files, package manifests or agent instructions, with `infra-change`. The `sensitive_paths` field in `pr-merged` and `pr-not-merged` records what it found.
+
+Auto-merge defaults to on. Set `PIZZA_DELIVERY_AUTO_MERGE=off` (also `0`, `false`, `no`) to disable it.
 
 Submit forms with a collapsed "> Additional Parameters" group (template, report only, max stages, context hint, risk flags):
 
