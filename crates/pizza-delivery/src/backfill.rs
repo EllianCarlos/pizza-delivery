@@ -255,9 +255,12 @@ mod tests {
             writeln!(socket, "null")?;
             Ok(())
         });
-        let refused =
-            run(&config, &ledger, dir.path()).expect_err("old daemon must prevent backfill");
-        daemon.join().expect("mock daemon handles version probe")?;
+        let Err(refused) = run(&config, &ledger, dir.path()) else {
+            bail!("old daemon must prevent backfill");
+        };
+        daemon
+            .join()
+            .map_err(|_| anyhow::anyhow!("mock daemon panicked"))??;
         assert!(refused.to_string().contains("upgrade and restart"));
         assert_eq!(store.read_timeline(&job)?, original);
 

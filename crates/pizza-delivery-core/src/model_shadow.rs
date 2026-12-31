@@ -452,7 +452,8 @@ mod tests {
     }
 
     #[test]
-    fn runs_without_a_cost_are_counted_not_summed_as_zero() {
+    fn a_model_shadow_row_reports_unknown_and_estimated_cost_runs() -> Result<(), serde_json::Error>
+    {
         let decision = Decision {
             decider: "d".to_owned(),
             arm: "a".to_owned(),
@@ -470,9 +471,10 @@ mod tests {
         }];
         let r = compare(&decision, &["implement".to_owned()], &actual, "completed");
         assert_eq!((r.cost_microusd, r.unknown_cost_runs), (Some(500_000), 2));
-        let json = serde_json::to_value(r).expect("serialize model shadow record");
+        let json = serde_json::to_value(r)?;
         assert_eq!(json["rows"][0]["unknown_cost_runs"], 2);
         assert_eq!(json["rows"][0]["estimated_cost_runs"], 1);
         assert_eq!(json["estimated_cost_runs"], 1);
+        Ok(())
     }
 }
