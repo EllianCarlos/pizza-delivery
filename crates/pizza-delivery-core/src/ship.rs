@@ -12,16 +12,58 @@ fn is_sensitive(path: &str) -> bool {
     let path = path.trim_start_matches("./");
     let name = path.rsplit('/').next().unwrap_or(path);
     path.starts_with(".github/workflows/")
+        || path.starts_with(".github/actions/")
         || path.starts_with(".githooks/")
         || path.starts_with(".husky/")
         || path.starts_with(".git/hooks/")
-        || name == ".envrc"
-        || name == "flake.nix"
-        || name == "flake.lock"
-        || name == "devenv.nix"
-        || name == "devenv.yaml"
-        || name == "devenv.lock"
-        || name == ".pre-commit-config.yaml"
+        || path.starts_with(".claude/")
+        || path.starts_with(".codex/")
+        || path.starts_with(".opencode/")
+        || path.starts_with(".agents/")
+        || matches!(
+            path,
+            ".cargo/config" | ".cargo/config.toml" | ".github/copilot-instructions.md"
+        )
+        || matches!(
+            name,
+            ".envrc"
+                | ".gitmodules"
+                | ".pre-commit-config.yaml"
+                | "flake.nix"
+                | "flake.lock"
+                | "devenv.nix"
+                | "devenv.yaml"
+                | "devenv.lock"
+                | "build.rs"
+                | "build.sh"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "CMakeLists.txt"
+                | "Makefile"
+                | "GNUmakefile"
+                | "makefile"
+                | "justfile"
+                | "Justfile"
+                | "Dockerfile"
+                | "Containerfile"
+                | "Cargo.lock"
+                | "package.json"
+                | "package-lock.json"
+                | "npm-shrinkwrap.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "bun.lock"
+                | "bun.lockb"
+                | "AGENTS.md"
+                | "CLAUDE.md"
+                | "GEMINI.md"
+                | "opencode.json"
+                | "opencode.jsonc"
+                | "netlify.toml"
+                | "vercel.json"
+        )
+        || name.starts_with("Dockerfile.")
+        || name.starts_with("Containerfile.")
         || (name.starts_with("install") && (name.ends_with(".sh") || !name.contains('.')))
 }
 
@@ -134,6 +176,22 @@ mod tests {
     fn infrastructure_files_are_sensitive() {
         for path in [
             ".github/workflows/ci.yml",
+            ".github/actions/check/action.yml",
+            ".claude/settings.json",
+            ".codex/config.toml",
+            ".opencode/agent/review.md",
+            ".agents/skills/review/SKILL.md",
+            ".cargo/config.toml",
+            ".gitmodules",
+            "crates/cli/build.rs",
+            "Makefile",
+            "justfile",
+            "docker/Dockerfile",
+            "docker/Dockerfile.dev",
+            "web/package.json",
+            "web/bun.lock",
+            "packages/admin/AGENTS.md",
+            "CLAUDE.md",
             ".githooks/pre-commit",
             ".husky/pre-push",
             ".envrc",

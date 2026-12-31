@@ -164,3 +164,36 @@ fn shipping_reports_both_sides_of_a_rename() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn shipping_lists_build_package_and_agent_instruction_files() -> TestResult {
+    let run = Scenario {
+        prompt: "update CI, build, package and agent instructions",
+        base_files: &[
+            (".github/workflows/ci.yml", "name: ci"),
+            ("AGENTS.md", "Repository instructions"),
+            ("build.rs", "fn main() {}"),
+            ("web/package.json", "{}"),
+            ("README.md", "Readme"),
+        ],
+        implement: "echo '# Updated' >> .github/workflows/ci.yml && \
+                    echo 'More instructions' >> AGENTS.md && \
+                    echo '// Updated' >> build.rs && \
+                    echo '{\"scripts\":{\"test\":\"true\"}}' > web/package.json && \
+                    echo 'ordinary change' >> README.md && \
+                    git commit -qam 'Update development files'",
+        ..Scenario::default()
+    }
+    .run()?;
+
+    let audit = run
+        .events
+        .iter()
+        .find(|row| row.kind == "sandbox-audit" && row.payload["pr_url"].is_string())
+        .expect("shipping audit");
+    assert_eq!(
+        audit.payload["diff_policy_result"],
+        json!("sensitive: .github/workflows/ci.yml, AGENTS.md, build.rs, web/package.json")
+    );
+    Ok(())
+}
