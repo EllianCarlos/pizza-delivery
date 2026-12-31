@@ -33,7 +33,7 @@ flowchart LR
   CLI["CLI and TUI (main.rs, tui/)"] -->|unix socket| D["server.rs, handler.rs"]
   Web["web/"] -->|HTTP and SSE| H["http.rs"]
   H --> D
-  D --> Core["pizza-delivery-core: pure decisions and types"]
+  D --> Core["pizza-delivery-core: pure decisions, types, agents/"]
   D --> W["worker/: runs stages, ships"]
   W --> Core
   W --> E["agent.rs, git.rs, sqlite_store.rs, sandbox.rs, mcp_broker.rs"]
@@ -45,7 +45,8 @@ flowchart LR
 |---|---|
 | Ledger events, job and stage state | `event.rs`, `job.rs`, `stage.rs`; `sqlite_store.rs` |
 | Which stages a job gets | `triage.rs`; `triage.rs` |
-| Which agent and model run a stage | `routing.rs`, `quota.rs`; `agent.rs`, `worker/stage.rs` |
+| Which agent and model run a stage | `routing.rs`, `quota.rs`; `worker/stage.rs` |
+| An agent CLI: command, capabilities, output parsing | `agents/`; `agent.rs` (see `docs/adding-an-agent.md`, ADR 0005) |
 | Retries, timeouts, budget | `resilience.rs`, `budget.rs`; `worker/mod.rs`, `worker/record.rs` |
 | Handoffs, review, confidence gate | `handoff.rs`, `review.rs`, `gate.rs`; `worker/accept.rs` |
 | PR, merge, red CI | `ship.rs`; `worker/ship.rs`, `git.rs` |

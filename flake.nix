@@ -1,5 +1,5 @@
 {
-  description = "pizza-delivery: autonomous prompt queue that ends at a draft PR";
+  description = "pizza-delivery: autonomous prompt queue that opens a PR and merges it when allowed";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

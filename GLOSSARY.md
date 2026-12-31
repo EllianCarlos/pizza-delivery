@@ -4,7 +4,7 @@
 
 **Stage**: one pipeline step inside a job (for example disambiguate, spec, implement, review).
 
-**Disambiguate**: the first stage of the plans that change code. It resolves and verifies the repository, gathers context from memory, the repository and linked URLs or PRs, restates the task, and records every leftover ambiguity as an assumption. It never asks questions. Later stages inherit its assumption list and do not re-record identical assumptions.
+**Disambiguate**: the first stage of the full-feature and bug-fix plans; an investigate plan runs it after `investigate`. It resolves and verifies the repository, gathers context from memory, the repository and linked URLs or PRs, restates the task, and records every leftover ambiguity as an assumption. It never asks questions. Later stages inherit its assumption list and do not re-record identical assumptions.
 
 **Handoff**: the validated document a finishing stage passes to the next stage.
 
