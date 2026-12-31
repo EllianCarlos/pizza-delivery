@@ -175,6 +175,11 @@ const NO_CHECKS_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 pub struct SystemGit;
 
 fn run(dir: &Path, args: &[&str]) -> Result<String> {
+    let stdout = run_raw(dir, args)?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+}
+
+fn run_raw(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -182,7 +187,7 @@ fn run(dir: &Path, args: &[&str]) -> Result<String> {
         .output()
         .context("run git")?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        Ok(out.stdout)
     } else {
         Err(anyhow!(
             "git {} failed: {}",
@@ -338,9 +343,15 @@ impl Git for SystemGit {
     fn changed_files(&self, repo: &Path, worktree: &Path) -> Result<Vec<String>> {
         let base = default_branch(repo)?;
         let range = format!("{base}...HEAD");
-        Ok(run(worktree, &["diff", "--name-only", &range])?
-            .lines()
-            .map(str::to_owned)
+        // Report a rename as a deletion and an addition, with literal filenames.
+        let paths = run_raw(
+            worktree,
+            &["diff", "--name-only", "--no-renames", "-z", &range],
+        )?;
+        Ok(paths
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
             .collect())
     }
 

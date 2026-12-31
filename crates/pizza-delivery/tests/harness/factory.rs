@@ -13,6 +13,7 @@ use super::{Harness, LedgerRow, TestResult, VALID_HANDOFF_AGENT};
 /// What differs between end-to-end cases.
 pub struct Scenario {
     pub prompt: &'static str,
+    pub base_files: &'static [(&'static str, &'static str)],
     /// Shell run by the implementing agent in the job's worktree.
     pub implement: &'static str,
     /// Extra environment for the daemon.
@@ -25,6 +26,7 @@ impl Default for Scenario {
     fn default() -> Self {
         Self {
             prompt: "add a greeting file",
+            base_files: &[],
             implement: "echo hello > greeting.txt\n\
                         git add greeting.txt\n\
                         git -c user.name=agent -c user.email=a@a commit -q -m 'add greeting'",
@@ -57,6 +59,17 @@ impl Scenario {
             harness = harness.with_env(key, value);
         }
         let repo = harness.repo()?;
+        if !self.base_files.is_empty() {
+            for (name, contents) in self.base_files {
+                let path = repo.join(name);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(path, contents)?;
+                harness.vcs(&repo, &["add", "--", name])?;
+            }
+            harness.vcs(&repo, &["commit", "-qm", "Add base files"])?;
+        }
         harness.vcs(&repo, &["push", "-q", "origin", "main"])?;
         let remote = PathBuf::from(harness.vcs(&repo, &["remote", "get-url", "origin"])?);
         let gh_log = harness.root().join("gh-calls");

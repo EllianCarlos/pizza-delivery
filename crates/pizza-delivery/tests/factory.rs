@@ -7,6 +7,7 @@ mod harness;
 
 use harness::factory::Scenario;
 use harness::TestResult;
+use serde_json::json;
 
 /// Triage, then the start of the job's plan.
 const INTAKE: &[&str] = &[
@@ -138,5 +139,28 @@ fn with_failing_ci_the_pull_request_is_never_merged() -> TestResult {
     assert!(run.stages().contains(&"fix"));
     assert!(!run.gh_calls()?.contains(&"pr merge".to_owned()));
     assert!(run.remote_git(&["show", "main:greeting.txt"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn shipping_reports_both_sides_of_a_rename() -> TestResult {
+    let run = Scenario {
+        prompt: "rename the workflow",
+        base_files: &[(".github/workflows/café.yml", "name: ci")],
+        implement: "git mv '.github/workflows/café.yml' '.github/workflows/ci.yml' && \
+                    git commit -qm 'Rename workflow'",
+        ..Scenario::default()
+    }
+    .run()?;
+
+    let audit = run
+        .events
+        .iter()
+        .find(|row| row.kind == "sandbox-audit" && row.payload["pr_url"].is_string())
+        .expect("shipping audit");
+    assert_eq!(
+        audit.payload["diff_policy_result"],
+        json!("sensitive: .github/workflows/café.yml, .github/workflows/ci.yml")
+    );
     Ok(())
 }
