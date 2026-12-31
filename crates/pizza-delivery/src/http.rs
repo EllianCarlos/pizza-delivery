@@ -126,6 +126,9 @@ fn connection(stream: TcpStream, api: &Api) -> std::io::Result<()> {
             )
         }
     };
+    if !api.gate.known_host(&req.headers, &origin) {
+        return write_reply(&stream, denied(403, "forbidden", "unknown host"));
+    }
     if req.method == "GET" && req.path == "/api/stream" {
         return stream_events(&stream, api, &req);
     }
