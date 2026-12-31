@@ -581,7 +581,14 @@ fn a_red_ci_that_also_fails_on_the_base_branch_gets_no_fix_round() -> Result<()>
 
 #[test]
 fn checks_are_awaited_even_when_the_pr_is_not_eligible_to_merge() -> Result<()> {
-    let rig = reviewed_rig()?;
+    let mut rig = reviewed_rig()?;
+    rig.config.trust.repos.insert(
+        "/src/my repo".to_owned(),
+        pizza_delivery_core::sandbox::RepoTrust {
+            protected_paths: vec!["flake.nix".to_owned()],
+            ..Default::default()
+        },
+    );
     *acquire(&rig.git.files, "files")? = vec!["flake.nix".to_owned()];
 
     run_reviewed(&rig)?;
