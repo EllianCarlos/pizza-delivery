@@ -134,6 +134,47 @@ fn cancelling_during_the_ci_wait_ends_the_wait() -> TestResult {
 }
 
 #[test]
+fn cancelling_interrupts_the_running_ci_command_and_releases_the_lease() -> TestResult {
+    let gh = tempfile::TempDir::new()?;
+    let at = gh.path().display();
+    let script = format!(
+        r#"#!/bin/sh
+case "$1 $2" in
+"pr create") echo https://github.com/o/r/pull/1;;
+"pr view")
+  trap '' TERM
+  sleep 120 &
+  echo "$$ $!" > {at}/pids.tmp
+  mv {at}/pids.tmp {at}/pids
+  wait;;
+"pr ready"|"pr merge") touch {at}/merged;;
+esac
+"#
+    );
+    fs::write(gh.path().join("gh"), script)?;
+    fs::set_permissions(gh.path().join("gh"), fs::Permissions::from_mode(0o755))?;
+    let path = format!("{at}:{}", std::env::var("PATH")?);
+    let agent = VALID_HANDOFF_AGENT.replacen("#!/bin/sh\n", "#!/bin/sh\necho work > work.txt\n", 1);
+    let h = Harness::with_agent(&agent)?.with_env("PATH", &path);
+    let id = h.submit_in_repo("change something")?;
+    let pids = gh.path().join("pids");
+    wait_until("the CI command to start", 30, || Ok(pids.exists()))?;
+    let pids = fs::read_to_string(pids)?;
+
+    let (status, reply) = h.http("POST", &format!("/api/jobs/{id}/cancel"), None)?;
+
+    assert_eq!(status, 200, "{reply}");
+    assert!(reply.to_string().contains("https://github.com/o/r/pull/1"));
+    wait_until("the CI command and its child to stop", 4, || {
+        Ok(pids.split_whitespace().all(|pid| !alive(pid)))
+    })?;
+    wait_until("the lease to go", 5, || Ok(leases(&h)? == 0))?;
+    assert_eq!(h.wait_for_end(&id)?["state"], "cancelled");
+    assert!(!gh.path().join("merged").exists());
+    Ok(())
+}
+
+#[test]
 fn a_queued_job_is_cancelled_over_http_and_stays_so_across_a_restart() -> TestResult {
     let h = Harness::with_agent("#!/bin/sh\nsleep 120\n")?
         .with_env("PIZZA_DELIVERY_MAX_RUNNING", "1")

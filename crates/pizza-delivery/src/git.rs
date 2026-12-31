@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 use crate::lock::acquire;
@@ -425,7 +427,7 @@ impl Git for SystemGit {
             if cancelled() {
                 return Ok(MergeReadiness::Cancelled);
             }
-            let json = gh(
+            let Some(json) = gh_cancellable(
                 worktree,
                 &[
                     "pr",
@@ -434,7 +436,11 @@ impl Git for SystemGit {
                     "--json",
                     "mergeable,mergeStateStatus,statusCheckRollup",
                 ],
-            )?;
+                cancelled,
+            )?
+            else {
+                return Ok(MergeReadiness::Cancelled);
+            };
             let waiting = match classify_pr_view(&json)? {
                 PrPoll::Ready => return Ok(MergeReadiness::Ready),
                 PrPoll::Blocked(reason) => return Ok(MergeReadiness::Blocked(reason)),
@@ -579,6 +585,55 @@ fn gh(dir: &Path, args: &[&str]) -> Result<String> {
         .args(args)
         .output()
         .context("run gh")?;
+    gh_output(args, out)
+}
+
+fn gh_cancellable(
+    dir: &Path,
+    args: &[&str],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<String>> {
+    let mut command = Command::new("gh");
+    command.current_dir(dir).args(args);
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run gh")?;
+    let pid = child.id();
+    fn drain(
+        mut pipe: impl Read + Send + 'static,
+    ) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+    let stdout = drain(child.stdout.take().context("gh stdout")?);
+    let stderr = drain(child.stderr.take().context("gh stderr")?);
+    let status = loop {
+        if cancelled() {
+            crate::process::kill_group(pid);
+            child.wait().context("wait for cancelled gh")?;
+            return Ok(None);
+        }
+        if let Some(status) = child.try_wait().context("wait for gh")? {
+            break status;
+        }
+        std::thread::sleep(CANCEL_POLL);
+    };
+    let out = Output {
+        status,
+        stdout: stdout.join().map_err(|_| anyhow!("read gh stdout"))??,
+        stderr: stderr.join().map_err(|_| anyhow!("read gh stderr"))??,
+    };
+    gh_output(args, out).map(Some)
+}
+
+fn gh_output(args: &[&str], out: Output) -> Result<String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
