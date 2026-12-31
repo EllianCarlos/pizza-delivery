@@ -296,6 +296,9 @@ impl Worker<'_> {
                 "the lease is gone".to_owned(),
             )));
         }
+        if claimed.name == "review" {
+            self.clear_review(claimed, run)?;
+        }
         let Some(rendered) = self.render_prompt(claimed, run)? else {
             return Ok(Attempt::Settled(Verdict::Fail(format!(
                 "no prompt template for stage '{}'",

@@ -219,20 +219,30 @@ impl Worker<'_> {
         Ok(Delivery::Retry)
     }
 
-    fn review_passed(&self, events: &[Event]) -> std::result::Result<(), String> {
+    pub(super) fn review_passed(&self, events: &[Event]) -> std::result::Result<(), String> {
         if !current_plan(events).iter().any(|s| s.name == "review") {
             return Err("the plan has no review stage".to_owned());
         }
-        let report = events.iter().rev().find_map(|e| match &e.payload {
-            EventPayload::ArtifactRecorded { kind, path, .. } if kind == "review-report" => {
-                Some(path.clone())
+        // A review recorded before verdicts existed left only its report.
+        let recorded = events.iter().rev().find_map(|e| match &e.payload {
+            EventPayload::ArtifactRecorded { kind, path, .. }
+                if kind == "review-verdict" || kind == "review-report" =>
+            {
+                Some((kind.clone(), path.clone()))
             }
             _ => None,
         });
-        let Some(text) = report.and_then(|path| self.read_data(&path)) else {
+        let Some((kind, text)) =
+            recorded.and_then(|(kind, path)| Some((kind, self.read_data(&path)?)))
+        else {
             return Err("no review report was recorded".to_owned());
         };
-        match review::parse_report(&text) {
+        let findings = if kind == "review-verdict" {
+            review::Verdict::read(&text).map(|v| v.findings())
+        } else {
+            review::parse_saved(&text)
+        };
+        match findings {
             Ok(findings) if review::blocking(&findings).is_empty() => Ok(()),
             Ok(_) => Err("the final review still has blocking findings".to_owned()),
             Err(e) => Err(format!("the review report is invalid: {e}")),

@@ -1,3 +1,4 @@
+use super::verdicts::{earlier_report, Earlier};
 use super::*;
 
 impl Worker<'_> {
@@ -56,6 +57,10 @@ impl Worker<'_> {
             _ => None,
         });
         let report = events.iter().rev().find_map(|e| match &e.payload {
+            EventPayload::ArtifactRecorded { kind, path, .. } if kind == "review-verdict" => {
+                let ruling = review::Verdict::read(&self.read_data(path)?).ok()?;
+                Some(ruling.render())
+            }
             EventPayload::ArtifactRecorded { kind, path, .. }
                 if kind == "review-report" || kind == "ci-failure" =>
             {
@@ -65,8 +70,21 @@ impl Worker<'_> {
         });
         let inherited = self.earlier_assumptions(&events, &claimed.stage_id);
         let artifact_dir = self.config.data_dir.join(&run.relative);
-        Ok(render(
+        let mut template = claimed.name.as_str();
+        let mut report = report;
+        if claimed.name == "review" {
+            match earlier_report(&artifact_dir, &events, &claimed.stage_id)? {
+                Earlier::Repair(original) => {
+                    template = "review-repair";
+                    report = Some(original.quoted());
+                }
+                Earlier::Input(first) => report = Some(first.quoted()),
+                Earlier::Nothing => {}
+            }
+        }
+        Ok(pizza_delivery_core::prompt::render_template(
             &self.templates(),
+            template,
             &Vars {
                 job: claimed.job.id.as_str(),
                 stage: &claimed.name,

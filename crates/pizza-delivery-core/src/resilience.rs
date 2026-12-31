@@ -14,6 +14,9 @@ pub enum RetryCause {
     Quota,
     InvalidHandoff,
     Crash,
+    /// A review report that could not be read. The same agent first rewrites
+    /// it, then reviews once more.
+    ReviewFormat,
 }
 
 impl RetryCause {
@@ -24,13 +27,14 @@ impl RetryCause {
             RetryCause::Quota => "quota",
             RetryCause::InvalidHandoff => "invalid-handoff",
             RetryCause::Crash => "crash",
+            RetryCause::ReviewFormat => "review-format",
         }
     }
 
     fn limit(self) -> usize {
         match self {
             RetryCause::Timeout | RetryCause::InvalidHandoff | RetryCause::Crash => 1,
-            RetryCause::Transient | RetryCause::Quota => 2,
+            RetryCause::Transient | RetryCause::Quota | RetryCause::ReviewFormat => 2,
         }
     }
 
