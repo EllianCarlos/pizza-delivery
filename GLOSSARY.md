@@ -4,7 +4,7 @@
 
 **Stage**: one pipeline step inside a job (for example disambiguate, spec, implement, review).
 
-**Disambiguate**: the first stage of every plan template. It resolves and verifies the repository, gathers context from memory, the repository and linked URLs or PRs, restates the task, and records every leftover ambiguity as an assumption. It never asks questions. Later stages inherit its assumption list and do not re-record identical assumptions.
+**Disambiguate**: the first stage of the plans that change code. It resolves and verifies the repository, gathers context from memory, the repository and linked URLs or PRs, restates the task, and records every leftover ambiguity as an assumption. It never asks questions. Later stages inherit its assumption list and do not re-record identical assumptions.
 
 **Handoff**: the validated document a finishing stage passes to the next stage.
 
@@ -16,7 +16,7 @@
 
 **Follow-up job**: a job created by the human replying to one or more feedback entries of an earlier job.
 
-**Auto-merge**: the ship-time step that marks a job's PR ready and merges it with a merge commit once review passed, the diff policy is clean, CI is green, the mergeable state is clean and any parent job's PR is already merged. When it does not merge, a `pr-not-merged` ledger event records the reason.
+**Auto-merge**: the ship-time step that marks a job's PR ready and merges it with a merge commit once review passed (no blocking findings), the diff policy is clean, CI is green, the mergeable state is clean and any parent job's PR is already merged. When it does not merge, a `pr-not-merged` ledger event records the reason.
 
 **Ledger**: the append-only log of everything that happened to every job.
 
@@ -28,7 +28,7 @@
 
 **Pipeline**: the view that shows one lane per job with one segment per stage.
 
-**Finished jobs**: jobs in a terminal state (completed, failed, cancelled). The Jobs page hides them by default; the "Show finished jobs" toggle or a job state filter that selects them shows them.
+**Finished jobs**: in the web UI, jobs that are completed, failed or cancelled. A needs-human job is also terminal but stays visible. The Jobs page hides them by default; the "Show finished jobs" toggle or a job state filter that selects them shows them.
 
 **Job state filter**: the multi-select in the Jobs page header that narrows every view (Table, Board, Pipeline) to the chosen states. Empty means no restriction, so visibility follows "Show finished jobs"; a non-empty filter wins over the toggle. Held in page state only, not persisted.
 
