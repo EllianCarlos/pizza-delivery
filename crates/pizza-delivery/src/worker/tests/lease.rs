@@ -677,6 +677,29 @@ fn a_settled_claim_cannot_finish_the_job_once_a_newer_claim_exists() -> Result<(
 }
 
 #[test]
+fn a_claim_reaped_before_its_stage_ended_cannot_finish_the_job() -> Result<()> {
+    let rig = Rig::new(vec![])?;
+    let a = claim(&rig, "A", "a")?.ok_or_else(|| anyhow!("A got no claim"))?;
+    let started = event(
+        "start",
+        &a.stage_id,
+        EventPayload::StageStarted { attempt: 1 },
+    );
+    rig.with_store(|s| s.append_claimed("A", started))?;
+    advance(&rig, rig.config.lease_ttl_ms + 1);
+    rig.worker().reap()?;
+
+    let late = EventPayload::JobNeedsHuman {
+        reason: "late".into(),
+    };
+    let written = rig.with_store(|s| s.append_claimed("A", event("late", &a.stage_id, late)));
+
+    assert!(written.is_err(), "{written:?}");
+    assert_ne!(rig.job_state()?, JobState::NeedsHuman);
+    Ok(())
+}
+
+#[test]
 fn reap_leaves_a_lease_renewed_after_it_was_listed_as_expired() -> Result<()> {
     let rig = Rig::new(vec![])?;
     let a = claim(&rig, "A", "a")?.ok_or_else(|| anyhow!("A got no claim"))?;
